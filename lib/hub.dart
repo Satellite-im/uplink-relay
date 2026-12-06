@@ -99,22 +99,41 @@ class Hub {
   /// On the rooms' relay: connections on other relays, by `link/number`.
   final Map<String, _End> _guests = {};
 
+  /// How many connections on other relays are held here under [id], for a test.
+  int guestsOf(String id) => _guests.values.where((e) => e.id == id).length;
+
   /// The most connections one linked relay has held here at once.
   static const guestsALink = 20000;
 
   /// Whether [said] is about rooms: what goes to the rooms' relay.
   static bool _aboutRooms(Map said) => said.containsKey('join') || said.containsKey('anchor') || said.containsKey('leave') || said.containsKey('look') || said.containsKey('unlook');
 
-  /// What [e] said about rooms ([data], words or a room packet), sent to the rooms' relay; false where there is none
-  /// linked now, and this relay keeps the room itself.
-  bool _roomsAway(_End e, Object data) {
-    e.roomsUsed = true;
+  /// Whether [said] is about who is here (`watch`, `mode`, `away`), or asks the accounts, the invite words or the
+  /// invites: kept on the rooms' relay with the rooms, so Uplink's relays are one place for them too (Matt, 2026-12-06:
+  /// "Yes, do the rest", of files, accounts, invites and friends' online dots working as one network).
+  static bool _sharedWithRooms(Map said) {
+    final dir = said['dir'];
+    if (dir is String) return Accounts.dirs.contains(dir) || InviteWords.dirs.contains(dir) || Invites.dirs.contains(dir);
+    return said['watch'] is List || said['mode'] is String || said['away'] is bool;
+  }
+
+  /// [e]'s rooms and what goes with them are on the rooms' relay: decided as it signs in (where the link to it is up
+  /// then), and kept for as long as it is connected ([_roomHomeMoved] closes it where that stops being so).
+  void _goesHome(_End e) {
     final fed = federation;
-    if (fed == null || !fed.roomsAway) return false;
-    final u = e.awayAs ??= ++_awayMade;
+    if (fed == null || !fed.roomsAway) return;
+    e.atHome = true;
+    final u = e.awayAs = ++_awayMade;
     _awayEnds[u] = e;
-    if (!fed.roomTo(u, e.id, e.device, data)) return false;
-    e.roomsAwayNow = true;
+  }
+
+  /// What [e] said ([data], words or a room packet), sent to the rooms' relay where its rooms are there; false where
+  /// they are here, and it is done here.
+  bool _roomsAway(_End e, Object data) {
+    final u = e.awayAs;
+    if (!e.atHome || u == null) return false;
+    // Not linked a moment: dropped, as a connection going would drop it; the link's going closes [e] in a moment.
+    federation?.roomTo(u, e.id, e.device, data);
     return true;
   }
 
@@ -133,7 +152,7 @@ class Hub {
   void _roomHomeMoved() {
     final away = federation?.roomsAway ?? false;
     for (final e in _here.values.expand((d) => d).toList()) {
-      if (e.roomsUsed && e.roomsAwayNow != away) e.ws.close(1012, 'rooms moved');
+      if (e.atHome != away) e.ws.close(1012, 'rooms moved');
     }
   }
 
@@ -153,7 +172,10 @@ class Hub {
       try {
         said = jsonDecode(data) as Map;
       } catch (_) {}
-      if (said != null && _aboutRooms(said)) _roomSaid(e, said);
+      if (said == null) return;
+      if (said['present'] == true) return _guestCame(e, said['mode']);
+      if (_aboutRooms(said)) return _roomSaid(e, said);
+      if (_sharedWithRooms(said)) _sharedSaid(e, said);
     } else if (data is List<int> && data.isNotEmpty && (data[0] == toRoom || data[0] == toRoomKept || data[0] == toRoomReaction)) {
       _packet(e, data);
     }
@@ -162,13 +184,86 @@ class Hub {
   /// On the rooms' relay: that connection closed.
   void _guestGone(int link, int u) {
     final e = _guests.remove('$link/$u');
-    if (e != null) _outOfRooms(e);
+    if (e != null) _guestLeft(e);
   }
 
   /// On the rooms' relay: the link with that relay closed, and every connection on it is let go.
   void _guestsGone(int link) {
     for (final key in _guests.keys.where((k) => k.startsWith('$link/')).toList()) {
-      _outOfRooms(_guests.remove(key)!);
+      _guestLeft(_guests.remove(key)!);
+    }
+  }
+
+  /// On the rooms' relay: connections on other relays that are signed in there, by name. Shown to whoever watches
+  /// them as anyone here is ([_present]); never handed a packet from here (they get those where they are).
+  final Map<String, List<_End>> _guestHere = {};
+
+  /// Whether [id] is using the app here or on a relay whose rooms are here.
+  bool _present(String id) => _isHere(id) || (_guestHere[id]?.isNotEmpty ?? false);
+
+  /// Every connection of [id]'s that counts for whether they are here: on this relay and on those whose rooms are here.
+  List<_End> _presentEnds(String id) => [...?_here[id], ...?_guestHere[id]];
+
+  /// A connection on another relay signed in there: here, for whoever watches its name.
+  void _guestCame(_End e, Object? mode) {
+    final list = _guestHere[e.id] ??= [];
+    if (list.any((d) => identical(d, e))) return;
+    final first = !_present(e.id);
+    list.add(e);
+    if (first && mode is String && (mode == 'busy' || mode == 'invisible')) _mode[e.id] = mode;
+    if (_awaySince.remove(e.id) != null && !first) {
+      for (final w in [...?_watching[e.id]]) {
+        _tell(w.ws, {'away': e.id, 'is': false, 'at': _now().millisecondsSinceEpoch});
+      }
+    }
+    if (first && _shown(e.id)) {
+      for (final w in [...?_watching[e.id]]) {
+        _tell(w.ws, {'came': e.id});
+        if (_mode[e.id] == 'busy') _tell(w.ws, {'busy': e.id, 'is': true});
+      }
+    }
+  }
+
+  /// A connection on another relay gone: out of its rooms, looks and watches, and where it was the name's last
+  /// connection anywhere here, gone to whoever watches it.
+  void _guestLeft(_End e) {
+    _outOfRooms(e);
+    for (final id in e.watches.toList()) {
+      final set = _watching[id];
+      set?.remove(e);
+      if (set != null && set.isEmpty) _watching.remove(id);
+    }
+    final list = _guestHere[e.id];
+    if (list == null || !list.remove(e)) return;
+    if (list.isEmpty) _guestHere.remove(e.id);
+    _stillHereOrGone(e.id);
+  }
+
+  /// One of [id]'s connections went: where another is left (here or on a relay whose rooms are here), maybe now away;
+  /// where none is, gone to whoever watches them, and when they were last using the app kept.
+  void _stillHereOrGone(String id) {
+    if (_present(id)) {
+      final away = _allAway(id);
+      if (away != _awaySince.containsKey(id)) {
+        final at = _now().millisecondsSinceEpoch;
+        if (away) {
+          _awaySince[id] = at;
+        } else {
+          _awaySince.remove(id);
+        }
+        for (final w in [...?_watching[id]]) {
+          _tell(w.ws, {'away': id, 'is': away, 'at': at});
+        }
+      }
+      return;
+    }
+    // Invisible, they were gone to watchers already, and their last seen was not moved on.
+    final hidden = _mode.remove(id) == 'invisible';
+    final at = _awaySince.remove(id) ?? _now().millisecondsSinceEpoch;
+    if (hidden) return;
+    _keepSeen(id, at);
+    for (final w in [...?_watching[id]]) {
+      _tell(w.ws, {'went': id, 'at': at});
     }
   }
 
@@ -179,6 +274,66 @@ class Hub {
     }
     for (final room in e.looks.toList()) {
       _unlook(e, room);
+    }
+  }
+
+  /// What [e] said of who is here (`watch`, `mode`, `away`) or to the accounts, invite words or invites ([_sharedWithRooms]),
+  /// done here: by one of this relay's connections, or one on a relay whose rooms are here.
+  void _sharedSaid(_End e, Map said) {
+    if (said['dir'] is String && Accounts.dirs.contains(said['dir'])) {
+      // A `dir` message goes to the part that names it, tried in this order; any other is the handles' to answer.
+      final a = accounts;
+      if (a == null) {
+        _tell(e.ws, {'dir': 'err', 'about': said['dir'], 'err': 'This server keeps no accounts.'});
+      } else {
+        a.said(e.id, said, e.tell);
+      }
+    } else if (said['dir'] is String && InviteWords.dirs.contains(said['dir'])) {
+      final w = words;
+      if (w == null) {
+        _tell(e.ws, {'dir': 'err', 'about': said['dir'], 'err': 'This server keeps no invite words.'});
+      } else {
+        w.said(e.id, said, e.tell);
+      }
+    } else if (said['dir'] is String && Invites.dirs.contains(said['dir'])) {
+      final i = invites;
+      if (i == null) {
+        _tell(e.ws, {'dir': 'err', 'about': said['dir'], 'err': 'This server keeps no invites.'});
+      } else {
+        i.said(e.id, said, e.tell);
+      }
+    } else if (said['watch'] is List) {
+      // Names to be told about from now on, and how each stands now: here, here but away, or when last seen.
+      final ids = (said['watch'] as List).where((i) => _hex(i, 32)).cast<String>().take(maxWatched).toList();
+      for (final id in ids) {
+        if (e.watches.length >= maxWatched && !e.watches.contains(id)) break;
+        e.watches.add(id);
+        (_watching[id] ??= {}).add(e);
+      }
+      _tell(e.ws, {
+        'here': [for (final id in ids) if (_shown(id)) id],
+        'away': [for (final id in ids) if (_shown(id) && _awaySince.containsKey(id)) id],
+        'busy': [for (final id in ids) if (_shown(id) && _mode[id] == 'busy') id],
+        'seen': {for (final id in ids) if (!_shown(id) && _seen.containsKey(id)) id: _seen[id]},
+      });
+    } else if (said['mode'] is String) {
+      // `{"mode": "online" | "busy" | "invisible"}`: how they are shown to whoever watches them from now on (GMFB-34).
+      _setMode(e.id, said['mode'] as String);
+    } else if (said['away'] is bool) {
+      // The app put away, or back in use: told to whoever watches them, once a change.
+      e.away = said['away'] as bool;
+      final away = _allAway(e.id);
+      if (away == _awaySince.containsKey(e.id)) return;
+      final at = _now().millisecondsSinceEpoch;
+      if (away) {
+        _awaySince[e.id] = at;
+      } else {
+        _awaySince.remove(e.id);
+      }
+      if (!_shown(e.id)) return;
+      for (final w in [...?_watching[e.id]]) {
+        _tell(w.ws, {'away': e.id, 'is': away, 'at': at});
+      }
     }
   }
 
@@ -856,7 +1011,7 @@ class Hub {
   void _setMode(String id, String said) {
     final mode = said == 'busy' || said == 'invisible' ? said : '';
     final was = _mode[id] ?? '';
-    if (mode == was || !_isHere(id)) return;
+    if (mode == was || !_present(id)) return;
     if (mode.isEmpty) {
       _mode.remove(id);
     } else {
@@ -883,7 +1038,7 @@ class Hub {
 
   /// Whether every device here under [id] has the app put away: away, under a name with several devices here, is
   /// every one of them away, and only then is the name told as away.
-  bool _allAway(String id) => (_here[id] ?? const <_End>[]).every((e) => e.away);
+  bool _allAway(String id) => _presentEnds(id).every((e) => e.away);
 
   /// [_mail]: packets held for each name that is away. [_rooms]: every room someone is in, by its key ([_keyOf]).
   /// [_watching]: for each watched name, the connections to tell when it comes, goes or is put away.
@@ -901,7 +1056,7 @@ class Hub {
   final Map<String, String> _mode = {};
 
   /// Here and not hiding: what watchers are told.
-  bool _shown(String id) => _isHere(id) && _mode[id] != 'invisible';
+  bool _shown(String id) => _present(id) && _mode[id] != 'invisible';
 
   void _keepSeen(String id, int at) {
     _seen.remove(id);
@@ -1204,32 +1359,9 @@ class Hub {
       handles?.went(e.id, e.tell);
       final list = _here[e.id];
       if (list == null || !list.remove(e)) return; // replaced by a newer connection from the same device
-      if (list.isNotEmpty) {
-        // Another device of theirs is still here: not gone, though maybe now away (every one left is).
-        final away = _allAway(e.id);
-        if (away != _awaySince.containsKey(e.id)) {
-          final at = _now().millisecondsSinceEpoch;
-          if (away) {
-            _awaySince[e.id] = at;
-          } else {
-            _awaySince.remove(e.id);
-          }
-          for (final w in [...?_watching[e.id]]) {
-            _tell(w.ws, {'away': e.id, 'is': away, 'at': at});
-          }
-        }
-        return;
-      }
-      _here.remove(e.id);
-      // Invisible, they were gone to watchers already, and their last seen was not moved on.
-      final hidden = _mode.remove(e.id) == 'invisible';
-      // Last seen: when they put the app away, where they had, else now.
-      final at = _awaySince.remove(e.id) ?? _now().millisecondsSinceEpoch;
-      if (hidden) return;
-      _keepSeen(e.id, at);
-      for (final w in [...?_watching[e.id]]) {
-        _tell(w.ws, {'went': e.id, 'at': at});
-      }
+      if (list.isEmpty) _here.remove(e.id);
+      _stillHereOrGone(e.id);
+      if (_present(e.id)) return;
       _say('${e.id.substring(0, 6)} left');
     }
 
@@ -1333,8 +1465,8 @@ class Hub {
         }
         final device = hello?['device'] is String && (hello!['device'] as String).length <= 64 ? hello['device'] as String : '';
         final made = _End(id as String, socket, (what) => _tell(socket, what), device: device, place: from, stamps: hello?['stamp'] == true);
+        final first = !_present(made.id);
         final list = _here[made.id] ??= [];
-        final first = list.isEmpty;
         // The same device again (a reconnect) takes its own place; the longest here goes where there are too many.
         for (final old in [...list.where((o) => o.device == device), if (list.length >= maxDevices) list.first]) {
           list.remove(old);
@@ -1369,6 +1501,9 @@ class Hub {
         // A mode said with the hello holds from the first moment: someone invisible never shows as come.
         final asked = hello?['mode'];
         if (first && asked is String && (asked == 'busy' || asked == 'invisible')) _mode[made.id] = asked;
+        // Its rooms, and who is here, on the rooms' relay where this relay has one linked now: it is here there too.
+        _goesHome(made);
+        if (made.atHome) _roomsAway(made, jsonEncode({'present': true, 'mode': ?(asked is String ? asked : null)}));
         if (first && _shown(made.id)) {
           for (final w in [...?_watching[made.id]]) {
             _tell(w.ws, {'came': made.id});
@@ -1401,28 +1536,9 @@ class Hub {
         // A username, where this relay's are held by another of Uplink's relays (GHOST_DIR_VIA): passed on to it with the
         // key this install proved here, and its answer told to the device that asked.
         federation!.passDir(e.id, said, e.tell, key: handles?.provedKey(e.id), place: e.place);
-      } else if (said['dir'] is String && Accounts.dirs.contains(said['dir'])) {
-        // A `dir` message goes to the part that names it, tried in this order; any other is the handles' to answer.
-        final a = accounts;
-        if (a == null) {
-          _tell(socket, {'dir': 'err', 'about': said['dir'], 'err': 'This server keeps no accounts.'});
-        } else {
-          a.said(e.id, said, (m) => _tell(socket, m));
-        }
-      } else if (said['dir'] is String && InviteWords.dirs.contains(said['dir'])) {
-        final w = words;
-        if (w == null) {
-          _tell(socket, {'dir': 'err', 'about': said['dir'], 'err': 'This server keeps no invite words.'});
-        } else {
-          w.said(e.id, said, (m) => _tell(socket, m));
-        }
-      } else if (said['dir'] is String && Invites.dirs.contains(said['dir'])) {
-        final i = invites;
-        if (i == null) {
-          _tell(socket, {'dir': 'err', 'about': said['dir'], 'err': 'This server keeps no invites.'});
-        } else {
-          i.said(e.id, said, (m) => _tell(socket, m));
-        }
+      } else if (_sharedWithRooms(said)) {
+        // On the rooms' relay where this connection's rooms are there, else here.
+        if (!_roomsAway(e, data as String)) _sharedSaid(e, said);
       } else if (said['dir'] is String) {
         final h = handles;
         if (h == null) {
@@ -1433,38 +1549,6 @@ class Hub {
           // someone on another relay needs to be friends with them (federation.dart).
           final fed = federation;
           h.said(e.id, said, fed != null && fed.on && said['dir'] == 'whois' ? (m) => e.tell(fed.withHome(m)) : e.tell);
-        }
-      } else if (said['watch'] is List) {
-        // Names to be told about from now on, and how each stands now: here, here but away, or when last seen.
-        final ids = (said['watch'] as List).where((i) => _hex(i, 32)).cast<String>().take(maxWatched).toList();
-        for (final id in ids) {
-          if (e.watches.length >= maxWatched && !e.watches.contains(id)) break;
-          e.watches.add(id);
-          (_watching[id] ??= {}).add(e);
-        }
-        _tell(socket, {
-          'here': [for (final id in ids) if (_shown(id)) id],
-          'away': [for (final id in ids) if (_shown(id) && _awaySince.containsKey(id)) id],
-          'busy': [for (final id in ids) if (_shown(id) && _mode[id] == 'busy') id],
-          'seen': {for (final id in ids) if (!_shown(id) && _seen.containsKey(id)) id: _seen[id]},
-        });
-      } else if (said['mode'] is String) {
-        // `{"mode": "online" | "busy" | "invisible"}`: how they are shown to whoever watches them from now on (GMFB-34).
-        _setMode(e.id, said['mode'] as String);
-      } else if (said['away'] is bool) {
-        // The app put away, or back in use: told to whoever watches them, once a change.
-        e.away = said['away'] as bool;
-        final away = _allAway(e.id);
-        if (away == _awaySince.containsKey(e.id)) return;
-        final at = _now().millisecondsSinceEpoch;
-        if (away) {
-          _awaySince[e.id] = at;
-        } else {
-          _awaySince.remove(e.id);
-        }
-        if (!_shown(e.id)) return;
-        for (final w in [...?_watching[e.id]]) {
-          _tell(w.ws, {'away': e.id, 'is': away, 'at': at});
         }
       } else if (_aboutRooms(said)) {
         // On the rooms' relay where this relay has one linked, else here.
@@ -1982,11 +2066,10 @@ class _End {
   final Set<String> watches = {};
   final Set<String> looks = {};
 
-  /// Rooms kept on one relay (Hub._roomsAway): whether it has said anything about rooms, the number its rooms go to the
-  /// rooms' relay under, and whether they went there (else they are here).
-  bool roomsUsed = false;
+  /// Rooms kept on one relay (Hub._goesHome): whether its rooms, and who is here, are on the rooms' relay (decided as it
+  /// signs in), and the number it goes there under.
+  bool atHome = false;
   int? awayAs;
-  bool roomsAwayNow = false;
 }
 
 /// A connection on another relay, held by the rooms' relay as one of its own (Hub._guestSaid): what is said to it goes

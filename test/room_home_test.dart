@@ -54,7 +54,6 @@ void main() {
     expect(joined['members'], [x.id], reason: 'the room is the one on the rooms\' relay');
     expect(y.frames.any((f) => f.length > 33 && f.sublist(33).join(',') == '1,2,3'), isTrue, reason: 'handed what the room kept');
     expect(x.said.any((m) => m['room'] == room && m['came'] == y.id), isTrue);
-    expect(near.hub.toString(), isNotNull);
 
     // What y says reaches x, and x's reaches y.
     y.socket.add(Uint8List.fromList([Hub.toRoom, ...unhex(room), 9, 9]));
@@ -113,6 +112,56 @@ void main() {
     expect([y.socket.isOpen, y.socket.other.code], [false, 1012]);
   });
 
+  test('who is here is one across the two: watched from either, someone on the near relay comes, is away and goes', () async {
+    final (net, home, near) = await twoRelays();
+    final x = Install(), y = Install(), w = Install();
+    await x.signIn(home);
+    x.say({'watch': [y.id]});
+    await net.settle();
+    expect(x.said.last['here'], isEmpty);
+    await y.signIn(near);
+    await net.settle();
+    expect(x.said.any((m) => m['came'] == y.id), isTrue, reason: 'y signed in on the near relay');
+    // y watches x (on the rooms' relay) and w (on the near relay too): both answered by the rooms' relay.
+    await w.signIn(near);
+    await net.settle();
+    y.say({'watch': [x.id, w.id]});
+    await net.settle();
+    expect((y.said.lastWhere((m) => m.containsKey('here'))['here'] as List).toSet(), {x.id, w.id});
+    y.say({'away': true});
+    await net.settle();
+    expect(x.said.any((m) => m['away'] == y.id && m['is'] == true), isTrue);
+    y.say({'mode': 'busy'});
+    await net.settle();
+    expect(x.said.any((m) => m['busy'] == y.id && m['is'] == true), isTrue);
+    // y on the rooms' relay too, with another device: leaving the near relay doesn't make them gone.
+    final y2 = Install.copyOf(y);
+    await y2.signIn(home, device: 'second');
+    await net.settle();
+    y.leave();
+    await net.settle();
+    expect(x.said.any((m) => m['went'] == y.id), isFalse);
+    y2.leave();
+    await net.settle();
+    expect(x.said.any((m) => m['went'] == y.id), isTrue);
+    // w goes: y, watching from the near relay, is told.
+    w.leave();
+    await net.settle();
+    expect(y.socket.isOpen, isFalse, reason: 'y left earlier');
+  });
+
+  test('accounts, invite words and invites are asked of the rooms\' relay', () async {
+    final (net, home, near) = await twoRelays();
+    final y = Install();
+    await y.signIn(near);
+    for (final dir in ['acct-get', 'word', 'invites']) {
+      y.say({'dir': dir});
+    }
+    await net.settle();
+    expect(y.said.where((m) => m['dir'] == 'err').map((m) => m['about']), ['acct-get', 'word', 'invites'], reason: 'answered (by a relay keeping none) after going there and back');
+    expect(home.hub.guestsOf(y.id), 1, reason: 'asked of the rooms\' relay, which holds y\'s connection');
+  });
+
   test('a relay the rooms\' relay doesn\'t keep linked can\'t put anyone in its rooms', () async {
     final net = FakeNet();
     final home = TestRelay(net, 'home.test', seed: 1, keep: ['wss://home.test/hub']);
@@ -123,11 +172,14 @@ void main() {
     expect(rogue.fed.roomsAway, isTrue);
     final x = Install(), y = Install();
     await x.signIn(home);
+    x.say({'watch': [y.id]});
+    await net.settle();
     await y.signIn(rogue);
     x.say({'join': room, 'token': token});
     y.say({'join': room, 'token': token});
     await net.settle();
     expect(x.said.any((m) => m['came'] == y.id), isFalse);
-    expect(jsonEncode(x.said), isNot(contains(y.id)));
+    expect(jsonEncode(x.said), isNot(contains(y.id)), reason: 'neither in the room nor shown as here');
+    expect(home.hub.guestsOf(y.id), 0);
   });
 }

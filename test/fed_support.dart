@@ -199,6 +199,12 @@ class Install {
     key = P256.publicOf(scalar);
     id = Hub.nameOf(key);
   }
+
+  /// Another device of [other]'s identity: the same key.
+  Install.copyOf(Install other) : scalar = other.scalar {
+    key = P256.publicOf(scalar);
+    id = Hub.nameOf(key);
+  }
   final List<int> scalar;
   late final List<int> key;
   late final String id;
