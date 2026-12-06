@@ -43,6 +43,10 @@ class ManageDoor {
   /// What is done with a request that checked out; none, and each is answered that nothing is set up.
   ManageHandler? handler;
 
+  /// Where set, every request is handed to it whole and its answer given back, nothing checked here: the relay apps'
+  /// own manager (the app's lib/relay_host/manage.dart, ManageServer) checks, pairs and signs each itself.
+  Future<Map<String, Object?>> Function(Map request)? whole;
+
   static const ops = {'get-limits', 'set-limits', 'stats', 'pause', 'resume'};
   static const within = Duration(minutes: 5);
   final Map<String, int> _seen = {};
@@ -90,6 +94,15 @@ class ManageDoor {
 
   /// [m]'s answer, where it checked out ([refusal]); else what was wrong.
   Future<Map<String, Object?>> answer(Object? m, String relay) async {
+    final w = whole;
+    if (w != null) {
+      if (m is! Map) return {'ok': false, 'err': 'bad'};
+      try {
+        return await w(m);
+      } catch (_) {
+        return {'ok': false, 'err': 'failed'};
+      }
+    }
     final why = refusal(m, relay);
     if (why != null) return {'ok': false, 'err': why};
     final h = handler;
