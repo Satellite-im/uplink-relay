@@ -86,7 +86,7 @@ void main() {
     test('read as written, split 20/70/10, and anything else refused', () {
       const l = HostLimits(disk: 50 * _gb, up: 2 << 20, down: 0, month: 500 * _gb, resetDay: 14, wifiOnly: true, drive: '/Volumes/Big/Uplink Relay', directWhenDown: true, public: true);
       final j = jsonDecode(l.encode()) as Map;
-      expect(j.keys.toSet(), {'v', 'disk', 'up', 'down', 'month', 'resetDay', 'wifiOnly', 'drive', 'directWhenDown', 'public'});
+      expect(j.keys.toSet(), {'v', 'disk', 'up', 'down', 'month', 'resetDay', 'wifiOnly', 'drive', 'directWhenDown', 'public', 'shares'});
       expect(j['v'], 1);
       expect(HostLimits.decode(l.encode()), l);
       expect(HostLimits.decode(jsonEncode({...j}..remove('directWhenDown')))!.directWhenDown, isFalse, reason: 'off unless chosen');
@@ -112,6 +112,44 @@ void main() {
       expect(HostUsage.nextReset('2026-12', 14), DateTime(2027, 1, 14));
       expect(roomHashOf(_room), hexOf(sha256(utf8.encode(_room))));
       expect(roomHashOf(_room), hasLength(64));
+    });
+  });
+
+  group('shares of the disk', () {
+    test('weights divide the disk, one missing counting 1; an 8 TB drive has no ceiling of its own', () {
+      const l = HostLimits(disk: 8000 * _gb, public: true, shares: {'public': 2, 'aa': 1});
+      final s = l.shareBytes(['public', 'aa', 'bb']);
+      expect(s, {'public': 4000 * _gb, 'aa': 2000 * _gb, 'bb': 2000 * _gb});
+      expect(const HostLimits(disk: 10 * _gb).shareBytes(['a', 'b', 'c']).values.fold<int>(0, (a, b) => a + b), 10 * _gb, reason: 'nothing lost to rounding');
+      expect(const HostLimits(disk: 10 * _gb, shares: {'a': 0}).shareBytes(['a', 'b'])['a'], 0);
+      final j = jsonDecode(l.encode()) as Map;
+      expect(j['shares'], {'aa': 1, 'public': 2});
+      expect(HostLimits.decode(jsonEncode({...j, 'shares': {'x': -1, 'y': 'lots', 'z': 3}}))!.shares, {'z': 3});
+      expect(HostLimits.decode(jsonEncode({...j}..remove('shares')))!.shares, isEmpty);
+    });
+
+    test('rooms counted under their circle or the public; a share used to its end borrows what others leave, and says so', () {
+      final dir = Directory.systemTemp.createTempSync('ghost-shares');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final t = Traffic(limits: const HostLimits(disk: 3 * _gb, public: true), usageFile: File('${dir.path}/usage.json'));
+      final circle = roomHashOf('circle-room');
+      t.circles({circle: {roomHashOf('space-room')}});
+      expect(t.keyOf('space-room'), circle);
+      expect(t.keyOf('circle-room'), circle);
+      expect(t.keyOf('someone-else'), 'public');
+      expect(t.shares, {circle: 1500000000, 'public': 1500000000});
+      t.room('space-room', up: 10, down: 5);
+      t.room('stranger', down: 7);
+      t.roomsKeep({'space-room': 1000000000, 'circle-room': 400000000, 'stranger': 100000000});
+      expect([t.keptBy(circle), t.keptBy('public'), t.keptAll], [1400000000, 100000000, 1500000000]);
+      expect(t.usage.byRoom.keys.toSet(), {circle, 'public'});
+      expect(t.mayKeep('space-room', 100000000), isTrue, reason: 'within its share');
+      expect(t.mayKeep('space-room', 1000000000), isTrue, reason: 'past it, borrowing what the public leaves');
+      expect(t.mayKeep('space-room', 1600000000), isFalse, reason: 'past the disk given');
+      t.roomsKeep({'space-room': 2500000000});
+      expect(t.borrowed, {circle: 1000000000});
+      expect(t.mayKeep('stranger', 400000000), isTrue, reason: 'the public takes back its own share');
+      expect(t.mayKeep('stranger', 1600000000), isFalse);
     });
   });
 

@@ -140,7 +140,7 @@ class Traffic {
   /// A room's share: [up] bytes handed out from it, [down] come in to it. Counted only: what waits is the socket's.
   void room(String room, {int up = 0, int down = 0}) {
     if (up <= 0 && down <= 0) return;
-    final hash = roomHashOf(room);
+    final hash = keyOf(room);
     if (!usage.byRoom.containsKey(hash) && usage.byRoom.length >= HostUsage.mostRooms) return;
     final r = usage.room(hash);
     r.up += up;
@@ -155,11 +155,56 @@ class Traffic {
       r.disk = 0;
     }
     for (final e in byRoom.entries) {
-      final hash = roomHashOf(e.key);
+      final hash = keyOf(e.key);
       if (!usage.byRoom.containsKey(hash) && usage.byRoom.length >= HostUsage.mostRooms) continue;
-      usage.room(hash).disk = e.value;
+      usage.room(hash).disk += e.value;
     }
     _dirty = true;
+  }
+
+  // --- shares of the disk (docs/CIRCLE_RELAYS.md, section 9) ------------------------------------------------------
+
+  Map<String, String> _shareOf = const {};
+  Set<String> _circles = const {};
+
+  /// Which share each room's data is kept under: [byCircle] gives, for each circle that accepted the relay (by its room
+  /// hash), the hashes of its rooms (its own, its spaces', its Files spaces'). A room of none is the public's while
+  /// the relay is shared with everyone, and its own otherwise. Counts already kept stay under the keys they had.
+  void circles(Map<String, Set<String>> byCircle) {
+    _circles = {...byCircle.keys};
+    _shareOf = {for (final e in byCircle.entries) for (final r in {e.key, ...e.value}) r: e.key};
+  }
+
+  /// The key [room]'s counts are kept by: its circle's room hash, `public`, or its own room hash.
+  String keyOf(String room) {
+    final hash = roomHashOf(room);
+    return _shareOf[hash] ?? (limits.public ? HostLimits.publicShare : hash);
+  }
+
+  /// The shares there are: each circle that accepted it, and the public's while it is shared with everyone.
+  Set<String> get shareKeys => {..._circles, if (limits.public) HostLimits.publicShare};
+
+  /// What each share may keep, in bytes.
+  Map<String, int> get shares => limits.shareBytes(shareKeys);
+
+  /// What everything keeps on disk now, and what [key]'s share keeps.
+  int get keptAll => usage.byRoom.values.fold(0, (n, r) => n + r.disk);
+  int keptBy(String key) => usage.byRoom[key]?.disk ?? 0;
+
+  /// Whether [bytes] more of [room]'s may be kept: within its share, or past it while the disk given has room (a
+  /// share not used lends its room to the others; the official relays move what was borrowed when its owner needs it
+  /// back, [borrowed]). A room of no share keeps what the disk given has room for.
+  bool mayKeep(String room, int bytes) {
+    final key = keyOf(room);
+    final share = shares[key];
+    if (share != null && keptBy(key) + bytes <= share) return true;
+    return keptAll + bytes <= limits.disk;
+  }
+
+  /// What each share keeps past its own room, borrowed from shares not used.
+  Map<String, int> get borrowed {
+    final all = shares;
+    return {for (final e in all.entries) if (keptBy(e.key) > e.value) e.key: keptBy(e.key) - e.value};
   }
 
   final Map<TrafficKind, int> _kinds = {for (final k in TrafficKind.values) k: 0};

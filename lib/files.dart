@@ -559,6 +559,7 @@ class Files {
         final t = traffic;
         if (t != null && t.capped) return _refuse(r, HttpStatus.insufficientStorage, 'This relay has passed its month\'s traffic.');
         if (t != null && !t.roomFor(size)) return _refuse(r, HttpStatus.insufficientStorage, 'This relay\'s drive is nearly full.');
+        if (t != null && !t.mayKeep(s.id, size)) return _refuse(r, HttpStatus.insufficientStorage, 'This circle\'s share of the relay is full.');
         if (s.blobs.length >= config.maxBlobs) return _refuse(r, HttpStatus.insufficientStorage, 'This space holds as many files as it can.');
         // Room promised and not yet written, per address: a room asked for and never filled holds the store's room
         // from everyone else (it is let go after ten minutes without a byte, a day with some).
