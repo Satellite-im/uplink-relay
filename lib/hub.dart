@@ -16,6 +16,7 @@ import 'pushes.dart';
 import 'turn.dart';
 import 'p256.dart';
 import 'sha256.dart';
+import 'traffic.dart';
 import 'ws_door.dart';
 
 /// The hub: where two people's apps find each other through this server (Matt, 2026-11-14: "implement a full relay
@@ -64,7 +65,7 @@ import 'ws_door.dart';
 /// - **What it does not carry:** a call's sound and picture. Those go between the phones directly (or through a
 ///   media relay); the hub carries only what sets a call up.
 class Hub {
-  Hub({DateTime Function()? now, this.verbose = false, Random? random, this.heldBytes = 1 << 30, this.maxConnections = 20000, this.handles, this.pushes, this.invites, this.accounts, this.words, this.turn = const TurnConfig(), List<String> helpers = const [], this.federation, Iterable<String> names = const [], this.dataDir, this.maxSignsV2 = 200000, this.newV2AnHour = 30, this.newV2AnHourAll = 5000, WireBudget? wire, this.oldAppHold = const Duration(minutes: 2), this.heldRefusalsMost = 1000, this.keepHeld = false, this.roomKeepBytes = 2 << 30, String? pass, String? passSalt, this.passGuessesFree = 5, this.passWaitFirst = const Duration(minutes: 1), this.passWaitMost = const Duration(hours: 1), this.passGuessesAll = 200, this.hosted = false, this.trustsProxy = true, this.hops = false, this.onion})
+  Hub({DateTime Function()? now, this.verbose = false, Random? random, this.heldBytes = 1 << 30, this.maxConnections = 20000, this.handles, this.pushes, this.invites, this.accounts, this.words, this.turn = const TurnConfig(), List<String> helpers = const [], this.federation, Iterable<String> names = const [], this.dataDir, this.maxSignsV2 = 200000, this.newV2AnHour = 30, this.newV2AnHourAll = 5000, WireBudget? wire, this.oldAppHold = const Duration(minutes: 2), this.heldRefusalsMost = 1000, this.keepHeld = false, this.roomKeepBytes = 2 << 30, String? pass, String? passSalt, this.passGuessesFree = 5, this.passWaitFirst = const Duration(minutes: 1), this.passWaitMost = const Duration(hours: 1), this.passGuessesAll = 200, this.hosted = false, this.trustsProxy = true, this.hops = false, this.onion, this.heldDir})
       : _now = now ?? DateTime.now,
         _started = (now ?? DateTime.now)(),
         _random = random ?? Random.secure(),
@@ -588,7 +589,11 @@ class Hub {
   /// (`GHOST_HUB_KEEP_HELD=1`): it puts sealed packets, and who each is for and from, on the server's disk for up to
   /// [holdFor]. Off, or with no [dataDir], nothing is written and everything is as it was.
   final bool keepHeld;
-  late final HeldStore? _store = keepHeld && dataDir != null ? HeldStore(Directory('${dataDir!.path}/held')) : null;
+  late final HeldStore? _store = keepHeld && (heldDir != null || dataDir != null) ? HeldStore(heldDir ?? Directory('${dataDir!.path}/held')) : null;
+
+  /// Where the held store is kept, where not under [dataDir] (`held/`): a circle relay's history on the drive its host
+  /// chose (docs/CIRCLE_RELAYS.md, section 2).
+  final Directory? heldDir;
 
   /// The store, for a test; null where [keepHeld] is off.
   HeldStore? get heldStore => _store;
@@ -825,6 +830,35 @@ class Hub {
   /// [WireBudget]): the whole process's unless given one.
   final WireBudget wire;
 
+  /// A circle relay's caps and counts (traffic.dart), carried by [wire]: rooms' shares and history catch-up counted, and
+  /// nothing more written to the held store while the drive is nearly full. None on the official relays.
+  Traffic? get traffic => wire.traffic;
+
+  /// Whether the held store may be written to now: not while a circle relay's drive is nearly full ([Traffic.diskLow]),
+  /// when what comes is held in memory alone.
+  bool get _mayStore => !(traffic?.diskLow ?? false);
+
+  /// What rooms keep now, by room id (a read-only room's under its own id), in bytes: for a circle relay's counts.
+  Map<String, int> keptByRoom() {
+    final out = <String, int>{};
+    for (final e in _kept.entries) {
+      final id = e.key.startsWith('ro:') ? e.key.substring(3) : e.key;
+      out[id] = (out[id] ?? 0) + e.value.frames.fold<int>(0, (n, h) => n + h.frame.length);
+    }
+    return out;
+  }
+
+  /// What rooms keep in all, and what is held for people away, in bytes; and when the oldest thing kept came.
+  int get keptBytes => _keptBytes;
+  int get heldNow => _held;
+  DateTime? get oldestKept {
+    DateTime? oldest;
+    for (final box in [..._kept.values.map((k) => k.frames), ..._mail.values]) {
+      if (box.isNotEmpty && (oldest == null || box.first.at.isBefore(oldest))) oldest = box.first.at;
+    }
+    return oldest;
+  }
+
   /// What an app from before is told when its account signs in with v2 here.
   static const refusedOld = 'This account signs in a newer way now: update Uplink on this device.';
 
@@ -975,7 +1009,7 @@ class Hub {
       box = _kept[name] = (hash: hash, frames: <_Held>[]);
     }
     final h = loaded ?? _Held(frame, _now());
-    if (loaded == null) h.seq = _store?.addKept(name, hash, h.at, frame) ?? 0;
+    if (loaded == null) h.seq = _mayStore ? _store?.addKept(name, hash, h.at, frame) ?? 0 : 0;
     box.frames.add(h);
     _keptBytes += frame.length;
     var bytes = box.frames.fold<int>(0, (n, h) => n + h.frame.length);
@@ -1700,9 +1734,14 @@ class Hub {
       if (room == null || !(room.members[from.id]?.contains(from) ?? false)) return;
       final frame = Uint8List.fromList([toRoomReaction, ...data.sublist(1, 17), ..._unhex(from.id), ...data.sublist(17)]);
       _keep(key, room.hash, frame);
+      var sent = 0;
       for (final m in room.members.values.expand((d) => d).toList()) {
-        if (!identical(m, from) && m.ws.isOpen) m.ws.add(frame);
+        if (!identical(m, from) && m.ws.isOpen) {
+          m.ws.add(frame);
+          sent++;
+        }
       }
+      traffic?.room(name, down: data.length, up: frame.length * sent);
     } else if ((data[0] == toRoom || data[0] == toRoomKept) && data.length > 17) {
       // [2][the room, 16 bytes][the packet]: to everyone else in it.
       final name = hexOf(data.sublist(1, 17));
@@ -1719,12 +1758,17 @@ class Hub {
       }
       if (data[0] == toRoomKept) _keep(key, room.hash, frame);
       // To every device of everyone in it, the sender's other devices too, but not the connection it came from.
+      var sent = 0;
       for (final e in room.members.entries.toList()) {
         if (reader && !room.writers.contains(e.key)) continue;
         for (final m in e.value.toList()) {
-          if (!identical(m, from) && m.ws.isOpen) m.ws.add(frame);
+          if (!identical(m, from) && m.ws.isOpen) {
+            m.ws.add(frame);
+            sent++;
+          }
         }
       }
+      traffic?.room(name, down: data.length, up: frame.length * sent);
     }
   }
 
@@ -1774,7 +1818,7 @@ class Hub {
       return false;
     }
     final h = _Held(frame, _now(), byDevice: byDevice);
-    h.seq = _store?.addMail(to, h.at, byDevice, frame) ?? 0;
+    h.seq = _mayStore ? _store?.addMail(to, h.at, byDevice, frame) ?? 0 : 0;
     box.add(h);
     _held += h.cost;
     // Their app is closed: woken where it can be (an iPhone's push; an Android phone looks for itself). Not for a
@@ -1899,7 +1943,16 @@ class Hub {
     _tell(e.ws, {'room': name, 'ok': true, 'members': others, if (room.owner != null) 'ro': room.writers.contains(e.id) ? 'writer' : 'reader', 'ice': ?turn.serverFor(e.id, now), 'at': now.millisecondsSinceEpoch});
     // What the room kept, for one who knows its token: written while this device was away.
     final kept = _kept[at];
-    if (kept != null && kept.hash == hash) _handOver(e.ws, keptFor(kept.frames, now, after));
+    if (kept != null && kept.hash == hash) {
+      final frames = keptFor(kept.frames, now, after);
+      final t = traffic;
+      if (t != null && frames.isNotEmpty) {
+        final bytes = frames.fold<int>(0, (n, f) => n + f.length);
+        t.kind(TrafficKind.history, bytes);
+        t.room(name, up: bytes);
+      }
+      _handOver(e.ws, frames);
+    }
     if (first) {
       for (final id in others) {
         for (final d in [...?room.members[id]]) {

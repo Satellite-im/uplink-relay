@@ -7,6 +7,7 @@ import 'dart:typed_data';
 import 'files_roster.dart';
 import 'p256.dart';
 import 'sha256.dart';
+import 'traffic.dart';
 
 /// A Files space's store (Matt, 2026-11-17: "add full functionality for filesharing in a space when the space is
 /// designated a Files Space"). A Files space has to work while whoever added a file is away, and the hub holds nothing
@@ -42,13 +43,21 @@ import 'sha256.dart';
 /// Layout: `<dir>/<space>/meta.json` (its token's hash, owner, blobs), `log.jsonl` (one sealed operation a line), and
 /// `blobs/<id>` (`<id>.part` while it is being written).
 class Files {
-  Files({required this.dir, this.config = const FilesConfig(), DateTime Function()? now, Random? random, this.verbose = false})
+  Files({required this.dir, this.config = const FilesConfig(), DateTime Function()? now, Random? random, this.verbose = false, this.traffic})
       : _now = now ?? DateTime.now,
         _random = random ?? Random.secure();
 
   final Directory dir;
   final FilesConfig config;
   final bool verbose;
+
+  /// A circle relay's caps and counts (traffic.dart): a blob's bytes wait their turn both ways and count against the
+  /// month, by space; no new file is taken at the month's cap or while the drive is nearly full. None on the official
+  /// relays.
+  final Traffic? traffic;
+
+  /// What each space holds now, by its id, in bytes.
+  Map<String, int> usedBySpace() => {for (final s in _spaces.values) s.id: s.used};
   final DateTime Function() _now;
   final Random _random;
 
@@ -547,6 +556,9 @@ class Files {
         if (size > config.maxFile) return _refuse(r, HttpStatus.requestEntityTooLarge, 'A file may be at most ${config.maxFile} bytes.');
         if (s.used + size > _quotaOf(s)) return _refuse(r, HttpStatus.insufficientStorage, 'This space is full.');
         if (_used + size > config.total) return _refuse(r, HttpStatus.insufficientStorage, 'The files server is full.');
+        final t = traffic;
+        if (t != null && t.capped) return _refuse(r, HttpStatus.insufficientStorage, 'This relay has passed its month\'s traffic.');
+        if (t != null && !t.roomFor(size)) return _refuse(r, HttpStatus.insufficientStorage, 'This relay\'s drive is nearly full.');
         if (s.blobs.length >= config.maxBlobs) return _refuse(r, HttpStatus.insufficientStorage, 'This space holds as many files as it can.');
         // Room promised and not yet written, per address: a room asked for and never filled holds the store's room
         // from everyone else (it is let go after ten minutes without a byte, a day with some).
@@ -777,8 +789,19 @@ class Files {
       ..contentLength = end - start + 1;
     if (range != null) res.headers.set('Content-Range', 'bytes $start-$end/$length');
     if (r.method == 'HEAD') return res.close();
+    final t = traffic;
     try {
-      await f.openRead(start, end + 1).pipe(res);
+      if (t == null) {
+        await f.openRead(start, end + 1).pipe(res);
+      } else {
+        // Each piece waits its turn under the upload cap, and counts against the month, by space.
+        await f.openRead(start, end + 1).asyncMap((piece) async {
+          await t.out(piece.length);
+          t.kind(TrafficKind.files, piece.length);
+          t.room(s.id, up: piece.length);
+          return piece;
+        }).pipe(res);
+      }
     } catch (_) {}
   }
 
@@ -848,6 +871,13 @@ class Files {
         if (written + piece.length > config.maxBody || offset + written + piece.length > b.size) {
           tooMuch = true;
           break;
+        }
+        final t = traffic;
+        if (t != null) {
+          // Under the download cap, the next piece is read only once this one's turn has come.
+          await t.into(piece.length);
+          t.kind(TrafficKind.files, piece.length);
+          t.room(s.id, down: piece.length);
         }
         hash.add(piece);
         await raf.writeFrom(piece);
