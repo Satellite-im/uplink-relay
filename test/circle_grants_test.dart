@@ -43,7 +43,7 @@ void main() {
   }
 
   Map<String, Object?> body({String roster = '', int? until0}) =>
-      {'t': 'relay-grant', 'v': 1, 'relay': relay, 'addr': 'ghost-relay://$relay', 'room': room, 'owner': owner.id, 'disk': 1000, 'up': 5, 'down': 0, 'until': until0 ?? until, 'roster': roster};
+      {'t': 'relay-grant', 'v': 1, 'relay': relay, 'addr': 'ghost-relay://$relay?via=wss%3A%2F%2Fbox.test%2Fhub', 'room': room, 'owner': owner.id, 'disk': 1000, 'up': 5, 'down': 0, 'until': until0 ?? until, 'roster': roster};
 
   test('the owner\'s grant is believed; changed, run out or reaching too far, it is not', () {
     final g = owner.sign(body());
@@ -54,6 +54,16 @@ void main() {
     expect(CircleGrant.check(g, now: now.add(const Duration(days: 91))), isNull);
     expect(CircleGrant.check(owner.sign(body(until0: now.add(const Duration(days: 200)).millisecondsSinceEpoch)), now: now), isNull);
     expect(CircleGrant.check({...g, 'by': member.id}, now: now), isNull, reason: 'by must be the key\'s');
+  });
+
+  test('an address naming a Direct node, or no official relay, is refused; a direct node id rides along where given', () {
+    final node = 'ef' * 32;
+    expect(CircleGrant.check(owner.sign({...body(), 'addr': 'ghost-relay://$relay?n=$node&via=wss%3A%2F%2Fbox.test%2Fhub'}), now: now), isNull);
+    expect(CircleGrant.check(owner.sign({...body(), 'addr': 'ghost-relay://$relay'}), now: now), isNull);
+    expect(CircleGrant.check(owner.sign({...body(), 'addr': 'ghost-relay://${'01' * 16}?via=box.test'}), now: now), isNull, reason: 'another relay\'s');
+    expect(CircleGrant.check(owner.sign({...body(), 'direct': 'nope'}), now: now), isNull);
+    expect(CircleGrant.check(owner.sign({...body(), 'direct': node}), now: now)?.direct, node);
+    expect(CircleGrant.check(owner.sign(body()), now: now)?.direct, isNull);
   });
 
   test('an admin\'s grant is believed through the owner\'s list; a member\'s, or one with a list the owner didn\'t sign, is not', () {

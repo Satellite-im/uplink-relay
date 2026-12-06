@@ -8,7 +8,8 @@ import 'p256.dart';
 ///
 /// A grant is the owner's, or an admin's, word that a circle relay serves their circle:
 ///
-///     {"t":"relay-grant","v":1,"relay":"<relay name>","addr":"ghost-relay://…","room":"<room hash>",
+///     {"t":"relay-grant","v":1,"relay":"<relay name>","addr":"ghost-relay://<relay name>?via=<official relay>",
+///      "direct":"<Direct node id, only where the host allows it>","room":"<room hash>",
 ///      "owner":"<owner hub id>","disk":…,"up":…,"down":…,"until":…,"roster":"<admin list, where by is an admin>",
 ///      "by":"<signer hub id>","key":"<signer public key, hex>","sig":"<base64>"}
 ///
@@ -17,7 +18,8 @@ import 'p256.dart';
 /// `roster` is base64 of the canonical JSON `{"g":{<admin id>:<grant>},"gs":…,"gv":…,"o":<owner key, hex>}`, the
 /// circle manifest's admin list (lib/circles/circle.dart), in which the owner signed each admin's grant
 /// (`ghost-circle admin|<owner key>|<id>`) and the list's generation (`ghost-circle grants|<owner key>|<gv>|<g>`); and
-/// where `until` is ahead, by no more than [mostDays].
+/// where `until` is ahead, by no more than [mostDays]. `addr` must name the relay through an official one and no Direct
+/// node (members reach a circle relay only through hops); `direct`, where there is one, is a node id.
 ///
 /// Old lists: an admin the owner has since removed still holds a list from when they were one, signed and true then.
 /// [CircleGrantBook] keeps the highest generation believed for each room and refuses a grant under an older one, as
@@ -26,7 +28,7 @@ import 'p256.dart';
 /// What it sees: the relay's name and address, the hash of the circle's room (never its name, seed or members), the
 /// limits, the owner's and admins' hub ids and the owner's key. Nothing said in the circle.
 class CircleGrant {
-  CircleGrant._(this.relay, this.addr, this.room, this.owner, this.by, this.disk, this.up, this.down, this.until, this.generation, this.admins, this.raw);
+  CircleGrant._(this.relay, this.addr, this.direct, this.room, this.owner, this.by, this.disk, this.up, this.down, this.until, this.generation, this.admins, this.raw);
 
   /// A grant lasts ninety days; one reaching further than this is refused.
   static const mostDays = 91;
@@ -35,6 +37,9 @@ class CircleGrant {
   static const mostAdmins = 64;
 
   final String relay, addr, room, owner, by;
+
+  /// The relay's Direct node id, where its host lets its circles reach it directly while the official relays are down.
+  final String? direct;
   final int disk, up, down, until;
 
   /// The admin list's generation (0 where the owner signed, or a circle from before generations), and the admins it
@@ -74,6 +79,9 @@ class CircleGrant {
       if (relay is! String || !RegExp(r'^[0-9a-f]{32}$').hasMatch(relay)) return null;
       if (room is! String || !RegExp(r'^[0-9a-f]{64}$').hasMatch(room)) return null;
       if (owner is! String || by is! String || until is! int) return null;
+      final addr = g['addr'], direct = g['direct'];
+      if (addr is! String || !isAddr(addr, relay)) return null;
+      if (direct != null && (direct is! String || !RegExp(r'^[0-9a-f]{64}$').hasMatch(direct))) return null;
       final at = (now ?? DateTime.now()).millisecondsSinceEpoch;
       if (until <= at || until > at + const Duration(days: mostDays).inMilliseconds) return null;
       if (!signed(g)) return null;
@@ -85,9 +93,21 @@ class CircleGrant {
         generation = list.generation;
         admins = list.admins;
       }
-      return CircleGrant._(relay, g['addr'] is String ? g['addr'] as String : '', room, owner, by, _int(g['disk']), _int(g['up']), _int(g['down']), until, generation, admins, Map.unmodifiable(g));
+      return CircleGrant._(relay, addr, direct as String?, room, owner, by, _int(g['disk']), _int(g['up']), _int(g['down']), until, generation, admins, Map.unmodifiable(g));
     } catch (_) {
       return null;
+    }
+  }
+
+  /// Whether [addr] is [relay]'s address through an official relay: `ghost-relay://<relay>?via=<hub>` and nothing else.
+  static bool isAddr(String addr, String relay) {
+    if (addr.length > 400) return false;
+    try {
+      final u = Uri.parse(addr);
+      final q = u.queryParameters;
+      return u.scheme == 'ghost-relay' && u.host == relay && !u.hasPort && u.userInfo.isEmpty && (u.path.isEmpty || u.path == '/') && q.length == 1 && (q['via'] ?? '').isNotEmpty;
+    } catch (_) {
+      return false;
     }
   }
 
