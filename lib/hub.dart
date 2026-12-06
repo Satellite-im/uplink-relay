@@ -1755,6 +1755,15 @@ class Hub {
         // A home record given or asked for, or a username on another relay (federation.dart). With federation off they
         // are answered as a relay from before answered them.
         federation!.said(e.id, said, e.tell, place: e.place);
+      } else if (federation != null && federation!.takesWithdraw(said)) {
+        // A circle relay's grant withdrawn by its host, the circle's owner or an admin (federation.dart, withdraw):
+        // only where this relay links circle relays.
+        if (said['dir'] == 'relay-manage') {
+          // A request for a relay with no address from a device that manages it, passed over its link.
+          federation!.manageFromApp(said, e.tell);
+        } else {
+          e.tell({'dir': 'relay-withdraw', 'ok': federation!.withdraw(said['w'] is Map ? said['w'] as Map : const {})});
+        }
       } else if (_sharedWithRooms(said)) {
         // On the rooms' relay where this connection's rooms are there. Not there (its link was down as this connection
         // signed in): a username where this relay's are held by another (GHOST_DIR_VIA) is passed on to it, never taken

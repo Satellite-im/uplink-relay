@@ -5,6 +5,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:ghost_relay/accounts.dart';
+import 'package:ghost_relay/circle_link.dart';
 import 'package:ghost_relay/fed_dial.dart';
 import 'package:ghost_relay/federation.dart';
 import 'package:ghost_relay/handles.dart';
@@ -53,9 +54,14 @@ class MemSocket implements HubSocket {
   @override
   Stream<Object?> get incoming => _incoming.stream;
 
+  /// Whether the way between the two ends has gone, as CGNAT forgetting it does: nothing gets through either way, and
+  /// neither end is told.
+  bool muted = false;
+  void mute() => muted = other.muted = true;
+
   @override
   void add(Object data) {
-    if (!_open || !other._open) return;
+    if (!_open || !other._open || muted) return;
     final carried = data is String ? data : Uint8List.fromList(data as List<int>);
     Object read = carried;
     if (carried is String) {
@@ -163,12 +169,12 @@ class FakeNet {
 class TestRelay {
   /// [shipped] makes every limit not named the one the relay ships with, where the default here is generous for what
   /// a test is not about: a test of a contest for a shared allowance asks for it.
-  TestRelay(this.net, this.host, {FedMode mode = FedMode.open, Set<String> allow = const {}, Set<String> block = const {}, bool public = true, String via = '', bool standingOpen = false, Set<String> standing = const {}, List<String> keep = const [], String dirVia = '', List<String> dirFor = const [], String roomHome = '', int seed = 1, int? packetsAMinute, int? bytesADay, int? lookupsAnHour, int? queuePackets, int? queueBytes, int? queuedBytes, int? maxLinks, int? maxPeers, int? checksAnHour, int? checksASecond, int? hellosAMinute, int? recordsAMinute, int? newRelaysAnHour, int? dialsAMinute, int? retriesAMinute, int? lookBacksAMinute, Directory? dataDir, int? maxOwn, int? maxOthers, int heldBytes = 96 << 20, bool fed = true, bool shipped = false, Directory? hubData, bool withAccounts = false, TextCodes? texts}) {
+  TestRelay(this.net, this.host, {FedMode mode = FedMode.open, Set<String> allow = const {}, Set<String> block = const {}, bool public = true, String via = '', bool standingOpen = false, Set<String> standing = const {}, List<String> keep = const [], String dirVia = '', List<String> dirFor = const [], String roomHome = '', int seed = 1, int? packetsAMinute, int? bytesADay, int? lookupsAnHour, int? queuePackets, int? queueBytes, int? queuedBytes, int? maxLinks, int? maxPeers, int? checksAnHour, int? checksASecond, int? hellosAMinute, int? recordsAMinute, int? newRelaysAnHour, int? dialsAMinute, int? retriesAMinute, int? lookBacksAMinute, Directory? dataDir, int? maxOwn, int? maxOthers, int heldBytes = 96 << 20, bool fed = true, bool shipped = false, Directory? hubData, bool withAccounts = false, TextCodes? texts, bool circles = false, CircleLimits circleLimits = const CircleLimits(), String grantsFile = '', GrantCheck? grantCheck, WithdrawCheck? withdrawCheck}) {
     const d = FedConfig();
     int pick(int? given, int generous, int ships) => given ?? (shipped ? ships : generous);
     this.fed = Federation(
       dataDir: dataDir,
-      config: FedConfig(mode: mode, allow: allow, block: block, publicHub: public ? url : '', via: via, packetsAMinute: packetsAMinute ?? d.packetsAMinute, bytesADay: bytesADay ?? d.bytesADay, lookupsAnHour: lookupsAnHour ?? d.lookupsAnHour, standingOpen: standingOpen, standing: standing, keep: keep, dirVia: dirVia, dirFor: dirFor, roomHome: roomHome),
+      config: FedConfig(mode: mode, allow: allow, block: block, publicHub: public ? url : '', via: via, packetsAMinute: packetsAMinute ?? d.packetsAMinute, bytesADay: bytesADay ?? d.bytesADay, lookupsAnHour: lookupsAnHour ?? d.lookupsAnHour, standingOpen: standingOpen, standing: standing, keep: keep, dirVia: dirVia, dirFor: dirFor, roomHome: roomHome, circles: circles, circleLimits: circleLimits, grantsFile: grantsFile),
       dial: net.dial,
       guard: DialGuard(now: net.now, dialsAMinute: pick(dialsAMinute, 1000, 30), retriesAMinute: pick(retriesAMinute, 1000, 30), lookBacksAMinute: pick(lookBacksAMinute, 1000, 10)),
       now: net.now,
@@ -184,6 +190,8 @@ class TestRelay {
       recordsAMinute: recordsAMinute ?? 240,
       newRelaysAnHour: pick(newRelaysAnHour, 1000, 8),
       homes: dataDir == null ? HomeBook(maxOwn: maxOwn ?? 20000, maxOthers: maxOthers ?? 10000, now: net.now) : null,
+      grantCheck: grantCheck,
+      withdrawCheck: withdrawCheck,
     );
     handles = Handles(now: net.now, random: Random(seed + 100), texts: texts)..load();
     moves = Moves(dataDir: hubData, now: net.now);
