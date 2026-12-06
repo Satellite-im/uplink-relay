@@ -6,9 +6,11 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'circle_link.dart';
 import 'fed_dial.dart';
 import 'handles.dart';
 import 'home_record.dart';
+import 'hop_link.dart';
 import 'hub.dart';
 import 'p256.dart';
 import 'sha256.dart';
@@ -29,7 +31,7 @@ enum FedMode {
 /// What federation reads from the server's environment (bin/relay.dart); every one has a default, and the default is
 /// off.
 class FedConfig {
-  const FedConfig({this.mode = FedMode.off, this.allow = const {}, this.block = const {}, this.publicHub = '', this.via = '', this.packetsAMinute = 1200, this.bytesADay = 512 << 20, this.lookupsAnHour = 600, this.ports = const {}, this.plain = false, this.standingOpen = false, this.standing = const {}, this.keep = const [], this.dirVia = '', this.dirFor = const [], this.roomHome = '', this.problems = const []});
+  const FedConfig({this.mode = FedMode.off, this.allow = const {}, this.block = const {}, this.publicHub = '', this.via = '', this.packetsAMinute = 1200, this.bytesADay = 512 << 20, this.lookupsAnHour = 600, this.ports = const {}, this.plain = false, this.standingOpen = false, this.standing = const {}, this.keep = const [], this.dirVia = '', this.dirFor = const [], this.roomHome = '', this.circles = false, this.circleLimits = const CircleLimits(), this.grantsFile = '', this.problems = const []});
 
   /// Reads `GHOST_FED`, the other `GHOST_FED_*` settings and `GHOST_PUBLIC_HUB` from [env]. Nothing typed wrong stops
   /// the relay: it is read as its default or passed over, and said in [problems].
@@ -149,6 +151,12 @@ class FedConfig {
         roomHome = url;
       }
     }
+    // Circle relays (docs/CIRCLE_RELAYS.md in the app, section 3): GHOST_FED_CIRCLES=on lets a relay with no address
+    // stay while it shows a good grant from one of its circles, so many for one circle and in all. Off unless set.
+    final circlesSaid = said('GHOST_FED_CIRCLES').toLowerCase();
+    if (circlesSaid.isNotEmpty && circlesSaid != 'on' && circlesSaid != 'off') problems.add('GHOST_FED_CIRCLES is on or off: read as off');
+    const c = CircleLimits();
+    final circleLimits = CircleLimits(each: number('GHOST_FED_CIRCLES_EACH', c.each, 1000), all: number('GHOST_FED_CIRCLES_ALL', c.all, 100000));
     return FedConfig(
       mode: mode,
       allow: names('GHOST_FED_ALLOW'),
@@ -167,6 +175,10 @@ class FedConfig {
       dirVia: dirVia,
       dirFor: dirFor,
       roomHome: roomHome,
+      circles: circlesSaid == 'on',
+      circleLimits: circleLimits,
+      // A circle relay's own grants (the keeper's app writes them): shown to the relays it stays linked to.
+      grantsFile: said('GHOST_FED_GRANTS'),
       problems: problems,
     );
   }
@@ -229,6 +241,15 @@ class FedConfig {
   /// circles showed everyone offline to someone on another of Uplink's relays). Only a relay this one keeps linked
   /// ([keep]) can be it, and that relay serves them only for the relays it keeps linked itself.
   final String roomHome;
+
+  /// Whether circle relays may stay linked to this one while they show a good grant (`GHOST_FED_CIRCLES=on`), and how
+  /// many ([circleLimits]: `GHOST_FED_CIRCLES_EACH` for one circle, `GHOST_FED_CIRCLES_ALL` for all). Off by default.
+  final bool circles;
+  final CircleLimits circleLimits;
+
+  /// On a circle relay: the file of its grants (`GHOST_FED_GRANTS`), shown to the relays it stays linked to ([via] and
+  /// [keep]). Empty for any other relay.
+  final String grantsFile;
 
   /// What in the environment could not be read, in words, for the keeper to see as the relay starts.
   final List<String> problems;
@@ -312,16 +333,34 @@ class Federation {
     this.recordsAMinute = 240,
     this.newRelaysAnHour = 8,
     HomeBook? homes,
+    GrantCheck? grantCheck,
+    WithdrawCheck? withdrawCheck,
   })  : _now = now ?? DateTime.now,
+        grantCheck = grantCheck ?? refuseGrants,
+        withdrawCheck = withdrawCheck ?? refuseWithdraws,
         _random = random ?? Random.secure(),
         guard = guard ?? DialGuard(plain: config.plain, ports: config.ports, now: now),
         homes = homes ?? HomeBook(file: dataDir == null || config.mode == FedMode.off ? null : File('${dataDir.path}/homes.json'), now: now) {
     _dial = dial ?? this.guard.dial;
+    hops = HopLinks(now: _now);
     // Off, nothing at all: no key is made or read, and no file is touched.
     if (!on) return;
     _loadKey();
     this.homes.load();
+    if (config.grantsFile.isNotEmpty) _grantsFile = CircleGrantsFile(File(config.grantsFile))..reload(most: config.circleLimits.grantsEach);
   }
+
+  /// How a circle relay's grant is checked, and a withdraw of one (circle_link.dart): stage 2's verifier once it is
+  /// wired in; until then every one is refused, so circles turned on link none.
+  final GrantCheck grantCheck;
+  final WithdrawCheck withdrawCheck;
+
+  /// The hops carried over this relay's links (hop_link.dart).
+  late final HopLinks hops;
+
+  /// On a circle relay: a connection to its own hub, for a hop that reaches it over a link (bin/relay.dart dials its
+  /// own port; the app's hosted relay its own door). None, and hops for it are refused.
+  Future<HopPipe> Function()? hopHere;
 
   /// Where `relay-key.json` and `homes.json` are kept; null keeps the key in memory and nothing across restarts.
   final Directory? dataDir;
@@ -706,8 +745,218 @@ class Federation {
     return toLearn && relay == null && config.allow.any(FedConfig._relayName.hasMatch);
   }
 
+  /// Whether [link] carries hops: a circle relay's link to an official relay, seen from either end.
+  bool _carriesHops(_Link link) => (link.circle && config.circles) || (link.outbound && link.circleStays);
+
+  /// What a link says besides federation's own (`"t"`): on an official relay, a circle relay's grants as they are now
+  /// and a hop it opens; on a circle relay, a hop for it and a grant withdrawn.
+  void _circleSaid(_Link link, Map m) {
+    if (!_carriesHops(link)) return;
+    switch (m['t']) {
+      case 'grants' when link.circle:
+        link.used = _now();
+        _setGrants(link, _goodGrants(link.id, m['grants'], other: link));
+      case 'withdrawn' when link.circleStays:
+        final room = m['room'];
+        if (room is String && _ownGrants.any((g) => g['room'] == room)) {
+          _ownWithdrawn.add(room);
+          _say('a grant was withdrawn: no longer shown');
+          // Every relay it stays with is shown what is left, so none keeps it on the one it was withdrawn at.
+          for (final l in _links) {
+            if (l.outbound && l.circleStays && l.socket.isOpen) _tell(l, {'t': 'grants', 'grants': _ownGrants});
+          }
+        }
+      case 'hop-open':
+        _hopOpened(link, m);
+      case 'hop-close':
+        hops.frame(link, m);
+    }
+  }
+
+  /// A hop opened on [link]. On an official relay, from a circle relay with `to`: carried on to that circle relay over
+  /// its own link, where the two share a circle. On a circle relay, from the official relay it dialled: to its own
+  /// hub ([hopHere]). Anything else is refused.
+  void _hopOpened(_Link link, Map m) {
+    final to = m['to'];
+    if (link.circle && to is String) {
+      final pipe = hops.took(link, m);
+      if (pipe == null) return;
+      _Link? target;
+      for (final l in _circleLinks.toList().reversed) {
+        if (l.id == to && l.id != link.id && _shareCircle(link, l)) {
+          target = l;
+          break;
+        }
+      }
+      final onward = target == null ? null : hops.open(target);
+      if (onward == null) return pipe.end();
+      splice(pipe, onward);
+      return;
+    }
+    final here = hopHere;
+    if (link.outbound && link.circleStays && to == null && here != null) {
+      final pipe = hops.took(link, m);
+      if (pipe == null) return;
+      pipe.pause();
+      unawaited(here().then((local) {
+        if (pipe.ended) return local.end();
+        splice(pipe, local);
+        pipe.resume();
+      }, onError: (_) => pipe.end()));
+      return;
+    }
+    final h = m['h'];
+    if (h is int) hops.refuse(link, h);
+  }
+
+  /// A hop to the circle relay named [relay], for an app at this relay's `/hop?relay=` (hop.dart): on an official
+  /// relay, over that relay's own link, where it stays here as a circle relay; on a circle relay, through the official
+  /// relay it stays linked to, which carries it on only where the two share a circle. Null where neither.
+  HopPipe? hopTo(String relay) {
+    if (!on || relay == id) return null;
+    if (config.circles) {
+      for (final l in _circleLinks.toList().reversed) {
+        if (l.id == relay) return hops.open(l);
+      }
+    }
+    if (_circle) {
+      for (final l in _links.reversed) {
+        if (l.outbound && l.circleStays && l.socket.isOpen) return hops.open(l, to: relay);
+      }
+    }
+    return null;
+  }
+
   /// Whether the relay named [relay] may stay linked to this one, its people reached and their packets passed on.
-  bool _mayStand(String relay) => (config.standingOpen || config.standing.contains(relay)) && _mayLink(relay: relay);
+  bool _mayStand(String relay) => ((config.standingOpen || config.standing.contains(relay)) || _circleStanding(relay)) && _mayLink(relay: relay);
+
+  // --- circle relays (docs/CIRCLE_RELAYS.md in the app, section 3) ---------------------------------------------------
+
+  /// On an official relay: the circle relays that showed a good grant, by name, with when the last of them runs out,
+  /// so what is for their people waits while one is away; and the grants withdrawn, as `relay room`, until the grant
+  /// would have run out.
+  final Map<String, int> _circleUntil = {};
+  final Map<String, int> _withdrawn = {};
+
+  /// On a circle relay: its own grants ([FedConfig.grantsFile]), the rooms withdrawn since they were written, and when
+  /// the file was last looked at.
+  CircleGrantsFile? _grantsFile;
+  final Set<String> _ownWithdrawn = {};
+  DateTime? _grantsLooked;
+
+  /// Whether this relay is a circle relay: it has grants to show.
+  bool get _circle => _ownGrants.isNotEmpty;
+
+  /// The grants this circle relay shows, those withdrawn left out.
+  List<Map<String, Object?>> get _ownGrants => [for (final g in _grantsFile?.grants ?? const <Map<String, Object?>>[]) if (!_ownWithdrawn.contains(g['room'])) g];
+
+  bool _circleStanding(String relay) {
+    final until = _circleUntil[relay];
+    return config.circles && until != null && until > _now().millisecondsSinceEpoch;
+  }
+
+  /// The circle links open, the newest last.
+  Iterable<_Link> get _circleLinks => _links.where((l) => l.circle && l.socket.isOpen);
+
+  /// [said] read as grants for the relay named [relay]: each checked ([grantCheck]), not withdrawn, the latest for each
+  /// circle, and only for circles that have room for one more circle relay here ([CircleLimits.each]), [other]
+  /// (the link being looked at again) not counted.
+  Map<String, CircleGrant> _goodGrants(String relay, Object? said, {_Link? other}) {
+    final out = <String, CircleGrant>{};
+    if (!config.circles || said is! List) return out;
+    final now = _now();
+    for (final g in said.take(config.circleLimits.grantsEach)) {
+      final shaped = CircleGrant.shape(g);
+      if (shaped == null || shaped.relay != relay || _withdrawn.containsKey('$relay ${shaped.room}')) continue;
+      final room = grantCheck(g as Map, relay: relay, now: now);
+      if (room == null || room != shaped.room) continue;
+      final had = out[room];
+      if (had == null || had.until < shaped.until) out[room] = shaped;
+    }
+    // Each circle's share: the circle relays linked here for it now, this one and the link looked at again left out.
+    out.removeWhere((room, _) {
+      final others = {for (final l in _circleLinks) if (!identical(l, other) && l.id != relay && l.grants.containsKey(room)) l.id};
+      return others.length >= config.circleLimits.each;
+    });
+    return out;
+  }
+
+  /// [link]'s grants are now [grants]: kept, or, where none is left, the link dropped.
+  void _setGrants(_Link link, Map<String, CircleGrant> grants) {
+    link.grants
+      ..clear()
+      ..addAll(grants);
+    if (grants.isEmpty) {
+      _say('circle relay ${link.id.substring(0, 6)} has no good grant left: link dropped');
+      link.socket.close(4403, 'no grant');
+      _lost(link);
+      return;
+    }
+    final until = grants.values.map((g) => g.until).reduce(max);
+    _circleUntil[link.id] = max(until, _circleUntil[link.id] ?? 0);
+  }
+
+  /// The rooms two circle relays share, by their live grants here: what a hop from one to the other needs.
+  bool _shareCircle(_Link a, _Link b) => a.grants.keys.any(b.grants.containsKey);
+
+  /// Whether what an app said is a withdraw of a circle relay's grant, for this relay to take: only where circles are
+  /// on.
+  bool takesWithdraw(Map said) => config.circles && said['dir'] == 'relay-withdraw';
+
+  /// A withdraw of a circle relay's grant (by its host, the circle's owner or an admin), as an app gives it: where it
+  /// checks out, that relay's grant for the circle is let go here, the relay is told, and a link left with none is
+  /// dropped. True where it was taken.
+  bool withdraw(Map w) {
+    final relay = w['relay'];
+    if (!config.circles || relay is! String || !FedConfig._relayName.hasMatch(relay)) return false;
+    final room = withdrawCheck(w, relay: relay);
+    if (room == null) return false;
+    // Kept as long as any grant for it could last: 90 days.
+    _withdrawn['$relay $room'] = _now().add(const Duration(days: 91)).millisecondsSinceEpoch;
+    while (_withdrawn.length > 100000) {
+      _withdrawn.remove(_withdrawn.keys.first);
+    }
+    for (final link in _circleLinks.toList()) {
+      if (link.id != relay || !link.grants.containsKey(room)) continue;
+      _tell(link, {'t': 'withdrawn', 'room': room});
+      _setGrants(link, {...link.grants}..remove(room));
+    }
+    return true;
+  }
+
+  /// On a circle relay: the grants file read again where it changed, and the relays it stays linked to shown what it
+  /// holds now.
+  void _lookAtGrants(DateTime now) {
+    final file = _grantsFile;
+    if (file == null) return;
+    if (_grantsLooked != null && now.difference(_grantsLooked!) < const Duration(seconds: 10)) return;
+    _grantsLooked = now;
+    if (!file.reload(most: config.circleLimits.grantsEach)) return;
+    for (final link in _links.toList()) {
+      if (!link.outbound || !link.socket.isOpen) continue;
+      if (link.circleStays) {
+        _tell(link, {'t': 'grants', 'grants': _ownGrants});
+      } else if (_circle && config.publicHub.isEmpty && (link.isVia || _kept(link))) {
+        // Linked before it had a grant: dialled again, now showing them.
+        link.socket.close(1000, 'grants');
+        _lost(link);
+      }
+    }
+  }
+
+  /// The grants that go in a hello: as many as leave it well inside the first message a hub takes (16 KB); the rest
+  /// follow once linked ([_lookAtGrants] sends them all).
+  List<Map<String, Object?>> _helloGrants() {
+    final out = <Map<String, Object?>>[];
+    var size = 0;
+    for (final g in _ownGrants) {
+      final n = jsonEncode(g).length + 1;
+      if (size + n > 12 << 10) break;
+      out.add(g);
+      size += n;
+    }
+    return out;
+  }
 
   // --- limits ---------------------------------------------------------------------------------------------------------
 
@@ -723,7 +972,7 @@ class Federation {
   /// Who a link's relay is, as allowances are counted: its address where this relay has checked one (`u:`), its name
   /// where its keeper listed it to stay (`r:`), else one of all the relays with no address (`*`), which share one
   /// allowance between them: a key is free to make.
-  String _whoOf(_Link link) => link.url != null ? 'u:${link.url}' : (link.standing && config.standing.contains(link.id) ? 'r:${link.id}' : '*');
+  String _whoOf(_Link link) => link.url != null ? 'u:${link.url}' : (link.standing && (link.circle || config.standing.contains(link.id)) ? 'r:${link.id}' : '*');
 
   /// The counts for one linked relay, by [_whoOf]; 1024 are kept.
   _Meter _meter(String who) {
@@ -1609,10 +1858,15 @@ class Federation {
         ..id = theirs
         ..key = k
         ..c = [for (var i = 0; i < 32; i++) _random.nextInt(256)];
-      final stay = url == config.via;
+      // A circle relay asks to stay with every relay it keeps linked, showing its grants; any other relay with no
+      // address, with the one it is reached through.
+      final circle = config.publicHub.isEmpty && _circle && (url == config.via || config.keep.contains(url));
+      final stay = url == config.via || circle;
       final sig = _sign(dialBytes(nonce: hello.nonce!, dialler: id, answerer: theirs, c: hello.c!, dialled: url, url: config.publicHub, stay: stay));
+      final grants = circle ? _helloGrants() : null;
+      hello.grantsSent = grants?.length ?? 0;
       try {
-        hello.socket.add(jsonEncode({'fed': 1, 'id': id, 'key': base64Encode(key), 'sig': base64Encode(sig), if (config.publicHub.isNotEmpty) 'url': config.publicHub, 'c': hexOf(hello.c!), if (stay) 'stay': true}));
+        hello.socket.add(jsonEncode({'fed': 1, 'id': id, 'key': base64Encode(key), 'sig': base64Encode(sig), if (config.publicHub.isNotEmpty) 'url': config.publicHub, 'c': hexOf(hello.c!), if (stay) 'stay': true, 'grants': ?grants}));
       } catch (_) {}
       return;
     }
@@ -1628,8 +1882,10 @@ class Federation {
     _hellosOut.remove(hello);
     _believe(url, base64Encode(hello.key!));
     _remember(_linkedOnce, url, _now(), 4096);
-    final made = hello.link = _Link(hello.socket, hello.id!, hello.key!, url, _now(), outbound: true, isVia: url == config.via);
+    final made = hello.link = _Link(hello.socket, hello.id!, hello.key!, url, _now(), outbound: true, isVia: url == config.via)..circleStays = m['stay'] == true && m['standing'] == 'circle';
     _links.add(made);
+    // Grants that did not fit in the hello follow it.
+    if (made.circleStays && hello.grantsSent < _ownGrants.length) _tell(made, {'t': 'grants', 'grants': _ownGrants});
     peer
       ..dialling = false
       ..failures = 0
@@ -1676,6 +1932,7 @@ class Federation {
   /// [link] is closed: what was on it unanswered waits for the next, and names asked on it are answered `down`.
   void _lost(_Link link) {
     if (!_links.remove(link)) return;
+    hops.gone(link);
     _say('link with ${link.id.substring(0, 6)} closed');
     onGuestsGone(link.n);
     if (config.roomHome.isNotEmpty && link.url == config.roomHome) onRoomHome();
@@ -1776,7 +2033,7 @@ class Federation {
       k = base64Decode(hello['key'] as String);
       sig = base64Decode(hello['sig'] as String);
     } catch (_) {}
-    if (k == null || sig == null || k.length != 33 || sig.length != 64 || !_hex(theirs, 32) || !_hex(hello['c'], 64) || Hub.nameOf(k) != theirs || (said != null && (said is! String || said.length > HomeRecord.maxAddress)) || (hello.containsKey('stay') && hello['stay'] is! bool)) return no('bad hello');
+    if (k == null || sig == null || k.length != 33 || sig.length != 64 || !_hex(theirs, 32) || !_hex(hello['c'], 64) || Hub.nameOf(k) != theirs || (said != null && (said is! String || said.length > HomeRecord.maxAddress)) || (hello.containsKey('stay') && hello['stay'] is! bool) || (hello.containsKey('grants') && hello['grants'] is! List)) return no('bad hello');
     if (theirs == id) return no('self');
     // The address it claims, where it claims one: a hub's, written as hubs' addresses are compared.
     final url = said is String ? canonicalHub(said) : null;
@@ -1805,15 +2062,31 @@ class Federation {
       if (busy) return no('busy');
       if (seen != base64Encode(k)) return no('address');
     }
+    // A circle relay: its grants, each checked, where circles are on here ([FedConfig.circles]); it stays while one is
+    // good. One already linked here as a circle relay is looked at again in place of the old link, which goes.
+    final grants = url == null && stay ? _goodGrants(theirs, hello['grants']) : const <String, CircleGrant>{};
+    final circle = grants.isNotEmpty;
+    if (circle) {
+      final others = {for (final l in _circleLinks) if (l.id != theirs) l.id};
+      if (others.length >= config.circleLimits.all) return no('circles full');
+    }
     if (!_room()) return no('busy');
     final sign = _sign(answerBytes(c: c, dialler: theirs, answerer: id, dialled: config.publicHub));
     // A relay with no address that asked to stay is told whether it may (`"stay": true`): its people are reached over
-    // this link only where it may, and its keeper's app says so either way. Nothing is said to anyone else.
-    final standing = url == null && stay && _mayStand(theirs);
+    // this link only where it may, and its keeper's app says so either way. Nothing is said to anyone else. A circle
+    // relay is told it stays as one (`"standing": "circle"`).
+    final standing = url == null && stay && (circle || _mayStand(theirs));
     try {
-      socket.add(jsonEncode({'ok': true, 'fed': 1, 'id': id, 'key': base64Encode(key), 'sig': base64Encode(sign), if (standing) 'stay': true}));
+      socket.add(jsonEncode({'ok': true, 'fed': 1, 'id': id, 'key': base64Encode(key), 'sig': base64Encode(sign), if (standing) 'stay': true, if (circle) 'standing': 'circle'}));
     } catch (_) {}
-    final link = _Link(socket, theirs, k, url, _now(), outbound: false, standing: standing);
+    final link = _Link(socket, theirs, k, url, _now(), outbound: false, standing: standing, circle: circle);
+    if (circle) {
+      for (final old in _circleLinks.where((l) => l.id == theirs).toList()) {
+        old.socket.close(1000, 'again');
+        _lost(old);
+      }
+      _setGrants(link, grants);
+    }
     _links.add(link);
     end.link = link;
     _say('linked with ${link.id.substring(0, 6)} (it dialled${link.standing ? ', and stays' : ''})');
@@ -1959,13 +2232,16 @@ class Federation {
       if (data[0] == toRelay) return _took(link, data, 37, null);
       if (data[0] == roomOut || data[0] == roomGone || data[0] == roomBack) return _roomFrame(link, data);
       if (data[0] == toRelayVia && data.length > 53) return _took(link, data, 53, hexOf(data.sublist(37, 53)));
+      if ((data[0] == HopLinks.hopData || data[0] == HopLinks.hopAck) && _carriesHops(link)) return hops.frame(link, data);
       return;
     }
     Map? m;
     try {
-      if (data is String && data.length <= 8192) m = jsonDecode(data) as Map;
+      // A circle relay's grants may be longer than anything else said on a link (an admin's carries the roster).
+      if (data is String && (data.length <= 8192 || (link.circle && data.startsWith('{"t":"grants"')))) m = jsonDecode(data) as Map;
     } catch (_) {}
     if (m == null) return;
+    if (m['t'] is String) return _circleSaid(link, m);
     if (m.containsKey('ack') || m.containsKey('nak')) return _answered(link, m);
     if (m.containsKey('pong')) {
       // The answer to a ping this relay sent on a link it keeps ([tick]): how long the way there and back took.
@@ -2246,13 +2522,26 @@ class Federation {
         _peers.remove(peer.key);
       }
     }
+    // Circle relays' grants as they run out: a link left with none is dropped. On a circle relay, its own grants read
+    // again where they changed.
+    if (config.circles) {
+      final ms = now.millisecondsSinceEpoch;
+      for (final link in _circleLinks.toList()) {
+        if (link.grants.values.any((g) => g.until <= ms)) _setGrants(link, {...link.grants}..removeWhere((_, g) => g.until <= ms));
+      }
+      _circleUntil.removeWhere((_, until) => until <= ms);
+      _withdrawn.removeWhere((_, until) => until <= ms);
+    }
+    if (on) _lookAtGrants(now);
+    hops.tick();
     // The relay this one stays linked to: dialled whenever the link is not up.
     if (on && config.via.isNotEmpty && !_stopped) {
       final via = _peerAt(config.via);
       if (via != null && _linkFor(via) == null) _wantLink(via);
     }
     // The relays kept linked (GHOST_FED_KEEP): each dialled whenever its link is down, and pinged every pingEvery.
-    if (on && config.publicHub.isNotEmpty && !_stopped) {
+    // A circle relay keeps them too, staying with each.
+    if (on && (config.publicHub.isNotEmpty || _circle) && !_stopped) {
       for (final url in config.keep) {
         if (_isSelfUrl(url)) continue;
         final peer = _peerAt(url);
@@ -2371,9 +2660,24 @@ class _Target {
 }
 
 /// A link with another relay, proven: whichever of the two dialled.
-class _Link {
-  _Link(this.socket, this.id, this.key, this.url, this.used, {required this.outbound, this.standing = false, this.isVia = false}) : n = ++_made;
+class _Link implements HopWire {
+  _Link(this.socket, this.id, this.key, this.url, this.used, {required this.outbound, this.standing = false, this.isVia = false, this.circle = false}) : n = ++_made;
   final HubSocket socket;
+
+  @override
+  void add(Object data) => socket.add(data);
+  @override
+  bool get isOpen => socket.isOpen;
+  @override
+  bool get dialler => outbound;
+
+  /// A circle relay that stays while it shows a good grant, and those grants by the circle's room hash (on the
+  /// official relay it dialled).
+  final bool circle;
+  final Map<String, CircleGrant> grants = {};
+
+  /// On the circle relay: the relay it dialled said it stays as one (`"standing": "circle"`).
+  bool circleStays = false;
 
   /// Its number among the links this program made: what the hub knows it by for the rooms it holds for another relay.
   final int n;
@@ -2534,6 +2838,9 @@ class _Ask {
 
 /// A hello under way with a relay this one dialled.
 class _Hello {
+  /// How many of its grants went in this relay's hello (a circle relay's).
+  int grantsSent = 0;
+
   _Hello(this.peer, this.socket, this.deadline);
   final _Peer peer;
   final HubSocket socket;
