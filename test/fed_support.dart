@@ -51,9 +51,12 @@ class MemSocket implements HubSocket {
   @override
   Stream<Object?> get incoming => _incoming.stream;
 
+  /// Hears nothing more, though both ends stay open: a connection a NAT on the way stopped carrying.
+  bool deaf = false;
+
   @override
   void add(Object data) {
-    if (!_open || !other._open) return;
+    if (!_open || !other._open || other.deaf) return;
     final carried = data is String ? data : Uint8List.fromList(data as List<int>);
     Object read = carried;
     if (carried is String) {
@@ -167,7 +170,7 @@ class TestRelay {
     this.fed = Federation(
       dataDir: dataDir,
       config: FedConfig(mode: mode, allow: allow, block: block, publicHub: public ? url : '', via: via, packetsAMinute: packetsAMinute ?? d.packetsAMinute, bytesADay: bytesADay ?? d.bytesADay, lookupsAnHour: lookupsAnHour ?? d.lookupsAnHour, standingOpen: standingOpen, standing: standing, keep: keep, dirVia: dirVia, dirFor: dirFor, roomHome: roomHome, public: share),
-      dial: (u) => net.dial(u, from: place),
+      dial: (u) => net.dial(u, from: this.place),
       guard: DialGuard(now: net.now, dialsAMinute: pick(dialsAMinute, 1000, 30), retriesAMinute: pick(retriesAMinute, 1000, 30), lookBacksAMinute: pick(lookBacksAMinute, 1000, 10)),
       now: net.now,
       random: Random(seed),
@@ -192,8 +195,9 @@ class TestRelay {
   final FakeNet net;
   final String host;
 
-  /// Where its dials come from, as the hub it dials counts places (an address; '' for none).
-  final String place;
+  /// Where its dials come from, as the hub it dials counts places (an address; '' for none). A test may move it, as a
+  /// home connection's address changes.
+  String place;
   late final Federation fed;
   late final Handles handles;
   late final Hub hub;

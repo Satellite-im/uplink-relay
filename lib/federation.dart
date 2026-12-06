@@ -747,12 +747,27 @@ class Federation {
   /// an official relay that answered its asking.
   bool _publicLink(_Link link) => link.public || (link.outbound && link.publicState != null);
 
-  /// The relays admitted now, with the room each last said it had (until one says, as if it had room: a put answered
-  /// `full` tells): where stage 4's Files store may place a copy.
+  /// The relays admitted now, with what each last said its public share has left (`chunk-room` with room `"*"`, asked
+  /// as it is admitted and every [publicRoomEvery], and the `left` of every answer since): where stage 4's Files store
+  /// may place a copy. Only the public share counts: what the keeper gave their circles is never placed on here. One
+  /// that hasn't said yet has none.
   List<Holder> get publicHolders => [
         for (final l in _links)
-          if (l.public && l.socket.isOpen && publicBook.isPublic(l.id)) Holder(l.id, HolderKind.public, left: l.publicLeft ?? (1 << 40)),
+          if (l.public && l.socket.isOpen && publicBook.isPublic(l.id)) Holder(l.id, HolderKind.public, left: l.publicLeft ?? 0),
       ];
+
+  /// How long the relay sharing waits, hearing nothing on a link to an official relay (which pings every [pingEvery]),
+  /// before it takes the link for cut and dials again.
+  static const silentFor = Duration(seconds: 90);
+
+  /// How often an admitted relay is asked how much room its public share has left.
+  static const publicRoomEvery = Duration(minutes: 10);
+
+  /// Asks [link]'s relay how much its public share has left ([publicHolders]).
+  void _askPublicRoom(_Link link) {
+    link.publicRoomAt = _now();
+    unawaited(askPublic(link.id, PublicFrames.room('*')));
+  }
 
   /// On the relay sharing: how it stands with the official relays, for its keeper's dashboard: `public` where one has
   /// admitted it, else `waiting` (with the soonest it may be) where one watches it, `full` where they took none, or
@@ -946,11 +961,27 @@ class Federation {
   /// past the grace placed again, and every public link pinged, one that stops answering closed (watched means
   /// answering, not only open).
   void _tickPublic(DateTime now) {
+    // On the relay sharing, often behind a home router or a carrier's NAT (section 9): nothing reaches in, the links
+    // are its own, and the official relays' pings (every [pingEvery], well inside a NAT's idle timeouts) keep them
+    // open. A link that has heard nothing for [silentFor] was cut on the way (a mapping dropped, a new address): it is
+    // closed, and dialled again as every kept link is.
+    if (_sharesPublic) {
+      for (final l in _links.toList()) {
+        if (l.outbound && l.publicState != null && l.socket.isOpen && now.difference(l.heardAt ?? l.used) >= silentFor) {
+          _say('no word from ${l.id.substring(0, 6)} for ${silentFor.inSeconds} s: dialling again');
+          l.socket.close(1000, 'silent');
+          _lost(l);
+        }
+      }
+    }
     if (!config.public.on) return;
     final due = publicBook.due();
     for (final relay in due.admitted) {
       for (final l in _links) {
-        if (l.id == relay && l.public && l.socket.isOpen) _tell(l, {'t': 'public', 'public': 'public'});
+        if (l.id == relay && l.public && l.socket.isOpen) {
+          _tell(l, {'t': 'public', 'public': 'public'});
+          _askPublicRoom(l);
+        }
       }
       _say('public relay ${relay.substring(0, 6)} admitted');
     }
@@ -959,6 +990,7 @@ class Federation {
     }
     for (final l in _links.toList()) {
       if (!l.public || !l.socket.isOpen) continue;
+      if (publicBook.isPublic(l.id) && (l.publicRoomAt == null || now.difference(l.publicRoomAt!) >= publicRoomEvery)) _askPublicRoom(l);
       final sent = l.pingSent;
       if (sent != null && now.difference(DateTime.fromMillisecondsSinceEpoch(sent)) >= pingEvery * 3) {
         l.socket.close(1000, 'silent');
@@ -2229,6 +2261,7 @@ class Federation {
   /// Something a linked relay said: a packet passed here (binary, [_took]), its answer to one sent it (`ack` or `nak`,
   /// [_answered]), a ping, a record it gives (`fed: home`), or a username asked or answered (`fed: whois`).
   void _heard(_Link link, Object? data) {
+    link.heardAt = _now();
     // Far past anything a link carries: not a relay that keeps the rules, and nothing more is read from it.
     if ((data is List<int> && data.length > Hub.maxPacket + 256) || (data is String && data.length > (_publicLink(link) ? publicFrameMost : 65536))) {
       link.socket.close(WebSocketStatus.messageTooBig, 'too big');
@@ -2711,6 +2744,8 @@ class _Link {
   /// and until when it is watched. Either end: the frames asked on it and not yet answered, by their `id`.
   bool public = false;
   DateTime? pongAt;
+  DateTime? publicRoomAt;
+  DateTime? heardAt;
   int? publicLeft;
   String? publicState;
   DateTime? publicUntil;

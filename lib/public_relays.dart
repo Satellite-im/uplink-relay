@@ -566,9 +566,15 @@ class PublicStore {
     }
   }
 
-  final int capacity;
+  /// The public share's ceiling: what `limits.json`'s `"shares"` gives `"public"` of the disk (section 9). Set again by
+  /// whatever divides the disk (stage 4 lends and reclaims room between the shares); what is past it stays until it
+  /// is moved, and nothing new is taken until there is room.
+  int capacity;
   final Directory? dir;
   final DateTime Function() _now;
+
+  /// What the public share has left.
+  int get left => max(0, capacity - used);
 
   static const keepCopiesFor = Duration(days: 30);
   static const mostChunk = 2 << 20;
@@ -601,18 +607,21 @@ class PublicStore {
     final room = frame['room'];
     final t = frame['t'];
     if (!PublicFrames.asked.contains(t) || id is! int) return null;
+    // Chunks name their space; `chunk-room` may also name `"*"`, the public share as a whole, which is what each space
+    // has too: everything here is the public share's.
     final chunkFrame = t is String && t.startsWith('chunk-');
-    if (chunkFrame ? (room is! String || !_hex64.hasMatch(room)) : room != '*') return out(Answer.gone);
+    final roomOk = room is String && (_hex64.hasMatch(room) || (room == '*' && (!chunkFrame || t == 'chunk-room')));
+    if (!roomOk) return out(Answer.gone);
     room as String;
     switch (t) {
       case 'chunk-put':
         final hash = frame['hash'], bytes = bytesOf(frame['bytes']);
         if (hash is! String || !_hex64.hasMatch(hash) || bytes == null || bytes.length > mostChunk || hexOf(sha256(bytes)) != hash) return out(Answer.gone);
         final k = '$room/$hash';
-        if (_sizes.containsKey(k)) return out(Answer.ok, {'left': capacity - used});
-        if (used + bytes.length > capacity) return out(Answer.full, {'left': capacity - used});
+        if (_sizes.containsKey(k)) return out(Answer.ok, {'left': left});
+        if (used + bytes.length > capacity) return out(Answer.full, {'left': left});
         _write(k, room, hash, bytes);
-        return out(Answer.ok, {'left': capacity - used});
+        return out(Answer.ok, {'left': left});
       case 'chunk-get':
         final hash = frame['hash'];
         if (hash is! String) return out(Answer.gone);
@@ -621,9 +630,9 @@ class PublicStore {
       case 'chunk-del':
         final hash = frame['hash'];
         if (hash is String) _delete('$room/$hash', room, hash);
-        return out(Answer.ok, {'left': capacity - used});
+        return out(Answer.ok, {'left': left});
       case 'chunk-room':
-        return out(used < capacity ? Answer.ok : Answer.full, {'left': capacity - used});
+        return out(left > 0 ? Answer.ok : Answer.full, {'left': left});
       case 'history-put' || 'held-put':
         final name = t == 'history-put' ? frame['name'] : frame['to'];
         final at = frame['at'], bytes = bytesOf(frame['frame']);
@@ -636,7 +645,7 @@ class PublicStore {
         (_copies[name] ??= []).add((at: at, frame: bytes));
         _copyOrder.add((name: name, at: at, size: bytes.length));
         used += bytes.length;
-        return out(Answer.ok, {'left': capacity - used});
+        return out(Answer.ok, {'left': left});
       case 'copies-get':
         final name = frame['name'], since = frame['since'];
         if (name is! String || since is! int) return out(Answer.gone);

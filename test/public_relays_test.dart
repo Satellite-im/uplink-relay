@@ -158,6 +158,56 @@ void main() {
     });
   });
 
+  group('the public share', () {
+    test('placement goes by what the public share says it has left, asked with chunk-room "*"', () async {
+      final net = FakeNet();
+      final o = TestRelay(net, 'official.example', share: _official);
+      final home = TestRelay(net, 'home.example', public: false, via: o.url, share: _sharing, seed: 9, place: '198.51.100.20')..fed.publicStore = PublicStore(capacity: 1000);
+      await net.settle();
+      await net.settle();
+      expect(o.fed.publicHolders, isEmpty);
+      await _passMinutes(net, 61);
+      expect(o.fed.publicHolders.single.left, 1000, reason: 'asked as it was admitted');
+      final placer = Placer(mover: _OwnStore(o.fed.id, o.fed.publicMover), candidates: (room) => [Holder(o.fed.id, HolderKind.official), ...o.fed.publicHolders]);
+      final big = _chunk(2000, 5), small = _chunk(600, 6);
+      expect((await placer.store(_room, _hashOf(big), big)).map((h) => h.kind), [HolderKind.official], reason: 'past the public share');
+      expect((await placer.store(_room, _hashOf(small), small)).map((h) => h.kind), [HolderKind.official, HolderKind.public]);
+      expect(o.fed.publicHolders.single.left, 400);
+      // The share made smaller (the keeper gave more to a circle): said at the next ask, nothing more placed.
+      home.fed.publicStore!.capacity = 500;
+      await _passMinutes(net, 10);
+      expect(o.fed.publicHolders.single.left, 0);
+      // "*" names the share in chunk-room alone; a chunk names its space.
+      final store = PublicStore(capacity: 10);
+      expect(store.answer({'t': 'chunk-room', 'id': 1, 'room': '*'}), {'t': 'chunk-ans', 'id': 1, 'a': 'ok', 'left': 10});
+      expect(store.answer({'t': 'chunk-put', 'id': 2, 'room': '*', 'hash': _hashOf([1]), 'bytes': base64Encode([1])})!['a'], 'gone');
+    });
+
+    test('behind a carrier\'s NAT: no inbound address, a new address mid-watch, a link the NAT stopped carrying', () async {
+      final net = FakeNet();
+      final o = TestRelay(net, 'official.example', share: _official);
+      final home = TestRelay(net, 'home.example', public: false, via: o.url, share: _sharing, seed: 9, place: '198.51.100.20')..fed.publicStore = PublicStore(capacity: 1 << 20);
+      await net.settle();
+      await net.settle();
+      await _passMinutes(net, 30);
+      // The carrier hands the home connection another address: the link drops and is dialled again from there.
+      home.place = '203.0.113.99';
+      net.cut(o.url);
+      await _passMinutes(net, 3);
+      expect(o.fed.linkedTo(home.id), isTrue);
+      await _passMinutes(net, 30);
+      expect(o.fed.publicBook.isPublic(home.id), isTrue, reason: 'the watch carried over the new address');
+      // The NAT stops carrying the link, both ends still open: the home relay hears no pings, gives it up and dials again.
+      final before = net.made[o.url]!.length;
+      net.made[o.url]!.last.deaf = true;
+      await _passMinutes(net, 4);
+      expect(net.made[o.url]!.length, greaterThan(before));
+      expect(home.fed.publicShare.state, 'public');
+      // Nothing ever dialled the home relay: it has no address, and none was needed.
+      expect(net.dialled.where((u) => u.contains('home.example')), isEmpty);
+    });
+  });
+
   group('range caps', () {
     test('so many from one /24 and in all; another range is still taken', () async {
       final net = FakeNet();
