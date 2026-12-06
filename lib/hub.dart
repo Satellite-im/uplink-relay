@@ -111,9 +111,13 @@ class Hub {
   /// Whether [said] is about who is here (`watch`, `mode`, `away`), or asks the accounts, the invite words or the
   /// invites: kept on the rooms' relay with the rooms, so Uplink's relays are one place for them too (Matt, 2026-12-06:
   /// "Yes, do the rest", of files, accounts, invites and friends' online dots working as one network).
+  ///
+  /// Every other `dir` message too, the handles' (usernames, souls, badges, linked accounts, what an install keeps):
+  /// one place for all of them across Uplink's relays. A home record and a username asked of a relay by name
+  /// ([Federation.takes]) are taken before this, by the relay itself.
   static bool _sharedWithRooms(Map said) {
     final dir = said['dir'];
-    if (dir is String) return Accounts.dirs.contains(dir) || InviteWords.dirs.contains(dir) || Invites.dirs.contains(dir);
+    if (dir is String) return true;
     return said['watch'] is List || said['mode'] is String || said['away'] is bool;
   }
 
@@ -173,7 +177,7 @@ class Hub {
         said = jsonDecode(data) as Map;
       } catch (_) {}
       if (said == null) return;
-      if (said['present'] == true) return _guestCame(e, said['mode']);
+      if (said['present'] == true) return _guestCame(e, said['mode'], said['key']);
       if (_aboutRooms(said)) return _roomSaid(e, said);
       if (_sharedWithRooms(said)) _sharedSaid(e, said);
     } else if (data is List<int> && data.isNotEmpty && (data[0] == toRoom || data[0] == toRoomKept || data[0] == toRoomReaction)) {
@@ -205,9 +209,21 @@ class Hub {
   List<_End> _presentEnds(String id) => [...?_here[id], ...?_guestHere[id]];
 
   /// A connection on another relay signed in there: here, for whoever watches its name.
-  void _guestCame(_End e, Object? mode) {
+  void _guestCame(_End e, Object? mode, [Object? key]) {
     final list = _guestHere[e.id] ??= [];
     if (list.any((d) => identical(d, e))) return;
+    // Told to the handles as one of this relay's own is, with the key it proved where it is when that key is the one
+    // its name is made from: its usernames, souls, badges, linked accounts and what it keeps are this relay's to
+    // answer, and what happens for it while connected is told to it over the link (Matt, 2026-12-06: "work to get it
+    // to 100%").
+    List<int>? proved;
+    if (key is String) {
+      try {
+        final k = base64Decode(key);
+        if (P256.isKey(k) && nameOf(k) == e.id) proved = k;
+      } catch (_) {}
+    }
+    handles?.came(e.id, e.tell, key: proved);
     final first = !_present(e.id);
     list.add(e);
     if (first && mode is String && (mode == 'busy' || mode == 'invisible')) _mode[e.id] = mode;
@@ -227,6 +243,7 @@ class Hub {
   /// A connection on another relay gone: out of its rooms, looks and watches, and where it was the name's last
   /// connection anywhere here, gone to whoever watches it.
   void _guestLeft(_End e) {
+    handles?.went(e.id, e.tell);
     _outOfRooms(e);
     for (final id in e.watches.toList()) {
       final set = _watching[id];
@@ -301,6 +318,17 @@ class Hub {
         _tell(e.ws, {'dir': 'err', 'about': said['dir'], 'err': 'This server keeps no invites.'});
       } else {
         i.said(e.id, said, e.tell);
+      }
+    } else if (said['dir'] is String) {
+      final h = handles;
+      if (h == null) {
+        _tell(e.ws, {'dir': 'err', 'about': said['dir'], 'err': 'This server keeps no handles.'});
+      } else {
+        // The asking connection's own tell, as came and went are given: the answer goes to the device that asked.
+        // Where relays talk, who has a username is told with their home record, as a linked relay is told it: what
+        // someone on another relay needs to be friends with them (federation.dart).
+        final fed = federation;
+        h.said(e.id, said, fed != null && fed.on && said['dir'] == 'whois' ? (m) => e.tell(fed.withHome(m)) : e.tell);
       }
     } else if (said['watch'] is List) {
       // Names to be told about from now on, and how each stands now: here, here but away, or when last seen.
@@ -1503,7 +1531,7 @@ class Hub {
         if (first && asked is String && (asked == 'busy' || asked == 'invisible')) _mode[made.id] = asked;
         // Its rooms, and who is here, on the rooms' relay where this relay has one linked now: it is here there too.
         _goesHome(made);
-        if (made.atHome) _roomsAway(made, jsonEncode({'present': true, 'mode': ?(asked is String ? asked : null)}));
+        if (made.atHome) _roomsAway(made, jsonEncode({'present': true, 'mode': ?(asked is String ? asked : null), 'key': base64Encode(key)}));
         if (first && _shown(made.id)) {
           for (final w in [...?_watching[made.id]]) {
             _tell(w.ws, {'came': made.id});
@@ -1532,23 +1560,15 @@ class Hub {
         // A home record given or asked for, or a username on another relay (federation.dart). With federation off they
         // are answered as a relay from before answered them.
         federation!.said(e.id, said, e.tell, place: e.place);
-      } else if (federation != null && federation!.passes(said)) {
-        // A username, where this relay's are held by another of Uplink's relays (GHOST_DIR_VIA): passed on to it with the
-        // key this install proved here, and its answer told to the device that asked.
-        federation!.passDir(e.id, said, e.tell, key: handles?.provedKey(e.id), place: e.place);
       } else if (_sharedWithRooms(said)) {
-        // On the rooms' relay where this connection's rooms are there, else here.
-        if (!_roomsAway(e, data as String)) _sharedSaid(e, said);
-      } else if (said['dir'] is String) {
-        final h = handles;
-        if (h == null) {
-          _tell(socket, {'dir': 'err', 'about': said['dir'], 'err': 'This server keeps no handles.'});
+        // On the rooms' relay where this connection's rooms are there. Not there (its link was down as this connection
+        // signed in): a username where this relay's are held by another (GHOST_DIR_VIA) is passed on to it, never taken
+        // here; anything else is answered here.
+        if (_roomsAway(e, data as String)) {
+        } else if (federation != null && federation!.passes(said)) {
+          federation!.passDir(e.id, said, e.tell, key: handles?.provedKey(e.id), place: e.place);
         } else {
-          // The asking connection's own tell, as came and went are given: the answer goes to the device that asked.
-          // Where relays talk, who has a username is told with their home record, as a linked relay is told it: what
-          // someone on another relay needs to be friends with them (federation.dart).
-          final fed = federation;
-          h.said(e.id, said, fed != null && fed.on && said['dir'] == 'whois' ? (m) => e.tell(fed.withHome(m)) : e.tell);
+          _sharedSaid(e, said);
         }
       } else if (_aboutRooms(said)) {
         // On the rooms' relay where this relay has one linked, else here.
