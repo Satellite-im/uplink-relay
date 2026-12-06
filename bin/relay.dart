@@ -14,6 +14,7 @@ import 'package:ghost_relay/hub.dart';
 import 'package:ghost_relay/invites.dart';
 import 'package:ghost_relay/invite_words.dart';
 import 'package:ghost_relay/market.dart';
+import 'package:ghost_relay/moves.dart';
 import 'package:ghost_relay/chain_pass.dart';
 import 'package:ghost_relay/hop.dart';
 import 'package:ghost_relay/peek.dart';
@@ -101,7 +102,11 @@ Future<void> _main(List<String> args) async {
   final invites = Invites(dataDir: data, phoneKeyOf: handles.phoneKeyOf, whoOf: handles.whoOf, verbose: verbose);
   // Uplink accounts' sealed backups, by address (accounts.dart; Matt, 2026-11-17: "We need to have a way to login to
   // existing accounts"): usernames and the texted code for a verified number are handles'.
-  final accounts = Accounts(dataDir: data, handles: handles, verbose: verbose);
+  // Identities that moved to new keys (moves.dart; the app's docs/COMPROMISE_RECOVERY.md): kept in moves.json, read by
+  // the hub (the hello, packets), the usernames (a contested one frozen) and the accounts (acct-move, "This wasn't me").
+  final moves = Moves(dataDir: data);
+  handles.moves = moves;
+  final accounts = Accounts(dataDir: data, handles: handles, moves: moves, verbose: verbose);
   // The account each identity belongs to, on the admin page (handles.dart, accountOf).
   handles.accountOf = accounts.accountOf;
   // The app's Share feedback, filed in a Notion board (feedback.dart): the integration's secret and the board from the
@@ -150,7 +155,7 @@ Future<void> _main(List<String> args) async {
   // This relay's onion address, where its keeper runs an onion service for it (GHOST_ONION; README.md, "Through Tor"):
   // said in the hello, so an app going through Tor reaches it there.
   final onion = RegExp(r'^[a-z2-7]{56}\.onion$').hasMatch((env['GHOST_ONION'] ?? '').trim()) ? env['GHOST_ONION']!.trim() : null;
-  final hub = Hub(verbose: verbose, handles: handles, pushes: pushes, invites: invites, accounts: accounts, words: words, turn: turn, helpers: helpers, federation: federation, names: names, dataDir: data, keepHeld: keepHeld, hops: hop != null, onion: onion);
+  final hub = Hub(verbose: verbose, handles: handles, pushes: pushes, invites: invites, accounts: accounts, words: words, turn: turn, helpers: helpers, federation: federation, names: names, dataDir: data, keepHeld: keepHeld, hops: hop != null, onion: onion, moves: moves);
   // The app in a browser (web_app.dart): the folder `flutter build web` made, where one is named (--web, or
   // GHOST_WEB_DIR); without it there is no /app/. The page and the hub are then one address, as a browser needs.
   final webDir = option('web', env['GHOST_WEB_DIR'] ?? '');
@@ -163,6 +168,8 @@ Future<void> _main(List<String> args) async {
   // own relay, with GHOST_FED on: it says at /reward whose it is, so they can claim it in the app.
   final rewards = env['GHOST_REWARDS'] == '1' ? Rewards(dataDir: data, give: handles.giveBounty, here: (r) => federation?.linkedTo(r) ?? false) : null;
   if (rewards != null) federation?.onCarried = rewards.carried;
+  // A keeper who moved to new keys: their claimed relays go to the new id once the move's window closes.
+  if (rewards != null) hub.onSettled.add(rewards.moveKeeper);
   final rewardCard = RewardCard.from(env, federation == null ? null : () => federation.id);
   // What the app asks of others, passed on so they see this relay's address and not the device's: usage events to
   // PostHog (usage_pass.dart; GHOST_USAGE=off for none, GHOST_USAGE_HOST, GHOST_USAGE_KEYS) and a wallet's questions

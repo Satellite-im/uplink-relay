@@ -10,6 +10,7 @@ import 'fed_dial.dart';
 import 'handles.dart';
 import 'home_record.dart';
 import 'hub.dart';
+import 'moves.dart';
 import 'p256.dart';
 import 'sha256.dart';
 
@@ -608,12 +609,15 @@ class Federation {
   bool Function(String id) _knows = (_) => false;
   bool Function(String hello) _ownNumber = (_) => false;
   Handles? _handles;
+  Moves? _moves;
 
   /// Told by the hub it serves ([Hub]) how a packet is handed to someone here ([Hub.deliver]), who is here, who has
   /// signed in here at all ([knows]: packets from other relays are kept only for them), whether a number is one its own
   /// hub made up for a hello it is still waiting on ([ownNumber]: how this relay knows itself when it dials itself), and
   /// who keeps the usernames.
-  void bind({required bool? Function(String to, String from, List<int> packet) deliver, required bool Function(String id) isHere, bool Function(String id)? knows, bool Function(String hello)? ownNumber, Handles? handles}) {
+  /// [moves]: the identities that moved to new keys, said to every linked relay and learnt from them.
+  void bind({required bool? Function(String to, String from, List<int> packet) deliver, required bool Function(String id) isHere, bool Function(String id)? knows, bool Function(String hello)? ownNumber, Handles? handles, Moves? moves}) {
+    _moves = moves;
     _deliver = deliver;
     _isHere = isHere;
     _knows = knows ?? isHere;
@@ -791,6 +795,10 @@ class Federation {
   String _takeRecord(Object? json, {required String from, bool byOwner = false, int? perHour}) {
     if (json is! Map) return 'shape';
     final a = json['a'], n = json['n'], s = json['s'];
+    // A move (`m`, the app's docs/COMPROMISE_RECOVERY.md, section 2): not part of what the record signs, it checks
+    // itself, and is the old identity's, whatever becomes of the record it came with.
+    final m = json['m'];
+    if (m is Map && a is String && m['o'] == a) _takeMove(m, from: from, perHour: perHour);
     // The very record held already needs no checking again: what an app says at every sign-in.
     if (a is String && n is int && s is String && s.length <= 128) {
       try {
@@ -833,6 +841,24 @@ class Federation {
     final kept = homes.keep(rec, byOwner: byOwner && rec.a == from);
     _changed();
     return kept ? 'kept' : 'held';
+  }
+
+  /// A move that came in a home record ([_takeRecord]): one known already costs nothing; any other is checked (two
+  /// signatures) under the giver's count of checks and everyone's this second, as a record is, and passed over past them.
+  void _takeMove(Map m, {required String from, int? perHour}) {
+    final moves = _moves;
+    if (moves == null) return;
+    final had = moves.of(m['o'] as String);
+    if (had != null && (had.move.sameAs(m) || (had.contest?.sameAs(m) ?? false))) return;
+    final now = _now();
+    final own = _checks.remove(from) ?? _Checks();
+    _checks[from] = own;
+    if (!own.hour.take(now, const Duration(hours: 1), perHour ?? checksAnHour)) return;
+    if (!_checksNow.take(now, const Duration(seconds: 1), checksASecond)) {
+      own.hour.back();
+      return;
+    }
+    moves.take(m);
   }
 
   // --- what an app says -------------------------------------------------------------------------------------------------
@@ -1296,7 +1322,22 @@ class Federation {
     while (link.gave.length > 4000) {
       link.gave.remove(link.gave.first);
     }
-    _tell(link, {'fed': 'home', 'rec': rec.toJson()});
+    _tell(link, {'fed': 'home', 'rec': {...rec.toJson(), 'm': ?_moves?.statementOf(a)}});
+  }
+
+  // --- identities that moved to new keys (moves.dart; the app's docs/COMPROMISE_RECOVERY.md, sections 4 and 9) -------
+
+  /// How far back the moves said to a relay as it links reach: one down longer than this learns of an older one the
+  /// first time anything passes for the old id (its record carries the move, and a packet to it is refused `retired`).
+  static const movesSaidBack = Duration(days: 31);
+
+  /// Says [e] to every relay linked now: `{"fed": "move", "entry": <MoveEntry.toJson>}`. A relay this one keeps linked
+  /// takes all of it; any other only its statements, which check themselves.
+  void tellMove(MoveEntry e) {
+    final said = {'fed': 'move', 'entry': e.toJson()..remove('holder')};
+    for (final l in _links) {
+      _tell(l, said);
+    }
   }
 
   /// Sends [out] on [link] under the link's next number: `[kind][number, 4 bytes][to][from]` (16 bytes each), the
@@ -1402,6 +1443,10 @@ class Federation {
         }
         peer.probing = true;
         return;
+      case 'retired':
+        // They moved to new keys: the other relay said the move just before this, and the sender is told (hub.dart).
+        _dequeue(out);
+        out.tell(null, 'moved');
       case 'full':
         _dequeue(out);
         out.tell(null, 'full');
@@ -1667,6 +1712,10 @@ class Federation {
 
   /// A link is made: whatever waits for its relay goes.
   void _linked(_Link link) {
+    // The moves of the last month, so a relay that was down meanwhile retires those ids too.
+    for (final e in _moves?.since(movesSaidBack) ?? const <MoveEntry>[]) {
+      _tell(link, {'fed': 'move', 'entry': e.toJson()..remove('holder')});
+    }
     if (config.roomHome.isNotEmpty && link.url == config.roomHome) onRoomHome();
     for (final peer in _peers.values.toList()) {
       if (identical(_linkFor(peer), link)) _pump(peer);
@@ -1984,6 +2033,13 @@ class Federation {
     }
     final who = _whoOf(link);
     switch (m['fed']) {
+      case 'move':
+        // A move another relay took. From one this relay keeps linked (Uplink's own), all of it as it says; from any
+        // other, its statements alone, under that relay's count of records (each costs two signatures checked).
+        final trusted = _kept(link);
+        if (!trusted && !_meter(who).records.take(_now(), const Duration(minutes: 1), recordsAMinute)) return;
+        link.used = _now();
+        _moves?.merge(m['entry'], trusted: trusted, authority: trusted && config.roomHome.isNotEmpty && link.url == config.roomHome);
       case 'home':
         // A record it gives: to show whom it speaks for, or where someone lives. Checked like any other, under that
         // relay's own counts; one too many to check just now is remembered, so a packet from them is answered busy.
@@ -2143,6 +2199,14 @@ class Federation {
     if (!meter.packets.take(now, const Duration(minutes: 1), config.packetsAMinute) || !meter.bytes.take(now, const Duration(days: 1), config.bytesADay, by: data.length)) return nak('limit');
     if (data.length - head > Hub.maxPacket + 32) return nak('big');
     final to = hexOf(data.sublist(5, 21)), from = hexOf(data.sublist(21, 37));
+    // An identity that moved: nothing is kept for it, and the relay that passed it is told the move first, so it can
+    // tell its sender (`retired`). Nothing is taken from it either, whoever passes it on.
+    final moves = _moves;
+    if (moves != null && moves.retired(to)) {
+      _tell(link, {'fed': 'move', 'entry': moves.of(to)!.toJson()..remove('holder')});
+      return nak('retired');
+    }
+    if (moves != null && moves.retired(from)) return nak('refused');
     // A relay speaks only for its own people; where this relay was too busy to check the record it gave a moment ago,
     // it is told to wait and send again.
     if (!_speaksFor(link, from)) return nak(link.busyFor.contains(from) ? 'busy' : 'home');

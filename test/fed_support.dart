@@ -4,12 +4,15 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:ghost_relay/accounts.dart';
 import 'package:ghost_relay/fed_dial.dart';
 import 'package:ghost_relay/federation.dart';
 import 'package:ghost_relay/handles.dart';
 import 'package:ghost_relay/home_record.dart';
 import 'package:ghost_relay/hub.dart';
+import 'package:ghost_relay/moves.dart';
 import 'package:ghost_relay/p256.dart';
+import 'package:ghost_relay/texts.dart';
 import 'package:test/test.dart';
 
 /// A hub's answer to a sign-in without its clock ("now", and "since" it started, said with every sign-in: relay/lib/hub.dart),
@@ -160,7 +163,7 @@ class FakeNet {
 class TestRelay {
   /// [shipped] makes every limit not named the one the relay ships with, where the default here is generous for what
   /// a test is not about: a test of a contest for a shared allowance asks for it.
-  TestRelay(this.net, this.host, {FedMode mode = FedMode.open, Set<String> allow = const {}, Set<String> block = const {}, bool public = true, String via = '', bool standingOpen = false, Set<String> standing = const {}, List<String> keep = const [], String dirVia = '', List<String> dirFor = const [], String roomHome = '', int seed = 1, int? packetsAMinute, int? bytesADay, int? lookupsAnHour, int? queuePackets, int? queueBytes, int? queuedBytes, int? maxLinks, int? maxPeers, int? checksAnHour, int? checksASecond, int? hellosAMinute, int? recordsAMinute, int? newRelaysAnHour, int? dialsAMinute, int? retriesAMinute, int? lookBacksAMinute, Directory? dataDir, int? maxOwn, int? maxOthers, int heldBytes = 96 << 20, bool fed = true, bool shipped = false, Directory? hubData}) {
+  TestRelay(this.net, this.host, {FedMode mode = FedMode.open, Set<String> allow = const {}, Set<String> block = const {}, bool public = true, String via = '', bool standingOpen = false, Set<String> standing = const {}, List<String> keep = const [], String dirVia = '', List<String> dirFor = const [], String roomHome = '', int seed = 1, int? packetsAMinute, int? bytesADay, int? lookupsAnHour, int? queuePackets, int? queueBytes, int? queuedBytes, int? maxLinks, int? maxPeers, int? checksAnHour, int? checksASecond, int? hellosAMinute, int? recordsAMinute, int? newRelaysAnHour, int? dialsAMinute, int? retriesAMinute, int? lookBacksAMinute, Directory? dataDir, int? maxOwn, int? maxOthers, int heldBytes = 96 << 20, bool fed = true, bool shipped = false, Directory? hubData, bool withAccounts = false, TextCodes? texts}) {
     const d = FedConfig();
     int pick(int? given, int generous, int ships) => given ?? (shipped ? ships : generous);
     this.fed = Federation(
@@ -182,8 +185,11 @@ class TestRelay {
       newRelaysAnHour: pick(newRelaysAnHour, 1000, 8),
       homes: dataDir == null ? HomeBook(maxOwn: maxOwn ?? 20000, maxOthers: maxOthers ?? 10000, now: net.now) : null,
     );
-    handles = Handles(now: net.now, random: Random(seed + 100))..load();
-    hub = Hub(now: net.now, random: Random(seed + 200), handles: handles, federation: fed ? this.fed : null, heldBytes: heldBytes, dataDir: hubData, keepHeld: hubData != null);
+    handles = Handles(now: net.now, random: Random(seed + 100), texts: texts)..load();
+    moves = Moves(dataDir: hubData, now: net.now);
+    handles.moves = moves;
+    accounts = withAccounts ? (Accounts(handles: handles, moves: moves, now: net.now)..load()) : null;
+    hub = Hub(now: net.now, random: Random(seed + 200), handles: handles, accounts: accounts, federation: fed ? this.fed : null, heldBytes: heldBytes, dataDir: hubData, keepHeld: hubData != null, moves: moves);
     if (public) net.hubs[url] = hub;
     net.relays[host] = this;
   }
@@ -193,6 +199,10 @@ class TestRelay {
   late final Federation fed;
   late final Handles handles;
   late final Hub hub;
+
+  /// The identities that moved, as this relay knows them (moves.dart); its accounts where it was made [withAccounts].
+  late final Moves moves;
+  late final Accounts? accounts;
 
   String get url => 'wss://$host/hub';
   String get id => fed.id;

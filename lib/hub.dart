@@ -12,6 +12,8 @@ import 'held_store.dart';
 import 'invites.dart';
 import 'kept_log.dart';
 import 'invite_words.dart';
+import 'move.dart';
+import 'moves.dart';
 import 'pushes.dart';
 import 'turn.dart';
 import 'p256.dart';
@@ -64,7 +66,7 @@ import 'ws_door.dart';
 /// - **What it does not carry:** a call's sound and picture. Those go between the phones directly (or through a
 ///   media relay); the hub carries only what sets a call up.
 class Hub {
-  Hub({DateTime Function()? now, this.verbose = false, Random? random, this.heldBytes = 1 << 30, this.maxConnections = 20000, this.handles, this.pushes, this.invites, this.accounts, this.words, this.turn = const TurnConfig(), List<String> helpers = const [], this.federation, Iterable<String> names = const [], this.dataDir, this.maxSignsV2 = 200000, this.newV2AnHour = 30, this.newV2AnHourAll = 5000, WireBudget? wire, this.oldAppHold = const Duration(minutes: 2), this.heldRefusalsMost = 1000, this.keepHeld = false, this.roomKeepBytes = 2 << 30, String? pass, String? passSalt, this.passGuessesFree = 5, this.passWaitFirst = const Duration(minutes: 1), this.passWaitMost = const Duration(hours: 1), this.passGuessesAll = 200, this.hosted = false, this.trustsProxy = true, this.hops = false, this.onion})
+  Hub({DateTime Function()? now, this.verbose = false, Random? random, this.heldBytes = 1 << 30, this.maxConnections = 20000, this.handles, this.pushes, this.invites, this.accounts, this.words, this.turn = const TurnConfig(), List<String> helpers = const [], this.federation, Iterable<String> names = const [], this.dataDir, this.maxSignsV2 = 200000, this.newV2AnHour = 30, this.newV2AnHourAll = 5000, WireBudget? wire, this.oldAppHold = const Duration(minutes: 2), this.heldRefusalsMost = 1000, this.keepHeld = false, this.roomKeepBytes = 2 << 30, String? pass, String? passSalt, this.passGuessesFree = 5, this.passWaitFirst = const Duration(minutes: 1), this.passWaitMost = const Duration(hours: 1), this.passGuessesAll = 200, this.hosted = false, this.trustsProxy = true, this.hops = false, this.onion, Moves? moves})
       : _now = now ?? DateTime.now,
         _started = (now ?? DateTime.now)(),
         _random = random ?? Random.secure(),
@@ -72,8 +74,11 @@ class Hub {
         names = hubNames(names),
         wire = wire ?? WireBudget.shared,
         _pass = pass == null || pass.isEmpty ? null : pass,
-        _passSaltGiven = passSalt {
-    federation?.bind(deliver: deliver, isHere: _isHere, knows: _knows, ownNumber: _nonces.contains, handles: handles);
+        _passSaltGiven = passSalt,
+        moves = moves ?? accounts?.moves ?? handles?.moves ?? Moves(dataDir: dataDir, now: now) {
+    handles?.moves ??= this.moves;
+    this.moves.listen(_moveChanged);
+    federation?.bind(deliver: deliver, isHere: _isHere, knows: _knows, ownNumber: _nonces.contains, handles: handles, moves: this.moves);
     final fed = federation;
     if (fed != null) {
       fed
@@ -83,6 +88,116 @@ class Hub {
         ..onRoomBack = _roomBack
         ..onRoomHome = _roomHomeMoved;
     }
+  }
+
+  // --- identities that moved to new keys (moves.dart; the app's docs/COMPROMISE_RECOVERY.md, sections 3 and 4) ---------
+  //
+  // Someone who thinks a device of theirs was copied starts over with new words and a new identity, and the old one signs
+  // that it moved. From then on this relay never takes the old id as anyone: its hello is refused with the move, every
+  // connection it has is closed at the moment the move is taken (here, and on the rooms' relay for those held there for
+  // another relay), packets to it are not kept and their senders are told, and what was held for it is dropped. Its
+  // username moves with it, and what is kept per hub id once the window has closed. Every relay linked to this one is
+  // told, and tells those linked to it, so the box and the eight relays all retire it whichever one heard it first.
+
+  /// The identities that moved (kept in `moves.json` where the hub's parts keep their files).
+  final Moves moves;
+
+  /// The close code a connection of an identity that moved is closed with, and the hello's refusal says why.
+  static const closedMoved = 4410;
+
+  /// What followed from a change in [e]'s move.
+  void _moveChanged(MoveEntry e, MoveChange change) {
+    final h = handles;
+    // Its username, linked handles and verified number, from whoever holds them now to [to].
+    void identityTo(String to) {
+      final from = e.holder ?? e.o;
+      if (from != to) h?.moveIdentity(from, to, to == e.o ? e.move.oldKey : (moves.keyOf(to) ?? e.move.newKey));
+      e.holder = to;
+    }
+
+    switch (change) {
+      case MoveChange.taken:
+        _retire(e.o);
+        // At once, to wherever the new id ends up (one that has itself moved since passes them on). A move contested from
+        // the start (a relay that heard both before this one heard either) is frozen on the old id.
+        identityTo(e.contested ? e.o : moves.follow(e.move.n));
+      case MoveChange.contested:
+        // Frozen: back on the old id, which can't connect, until one claimant gives it up.
+        identityTo(e.o);
+      case MoveChange.released:
+        final left = e.claims;
+        if (!e.frozen && left.length == 1) {
+          identityTo(moves.follow(left.single.n));
+        } else if (left.isEmpty) {
+          // No one claims it: the username is no one's.
+          h?.releaseFrozen(e.holder ?? e.o);
+        }
+      case MoveChange.changed:
+        break;
+      case MoveChange.settled:
+        final left = e.claims;
+        if (left.length == 1) {
+          final to = moves.follow(left.single.n);
+          h?.moveKept(e.o, to);
+          for (final f in onSettled) {
+            f(e.o, to);
+          }
+        }
+    }
+    federation?.tellMove(e);
+    moves.save();
+  }
+
+  /// Told as a move settles (rewards.dart: the relays a keeper claimed go to the new id).
+  final List<void Function(String old, String next)> onSettled = [];
+
+  /// [old] is retired here: every connection of its closed, here and held here for another relay, and what was held for
+  /// it dropped (the thief could have collected it; the person's devices have it already, or never will).
+  void _retire(String old) {
+    for (final e in [...?_here[old]]) {
+      e.ws.close(closedMoved, 'moved');
+    }
+    for (final key in _guests.keys.toList()) {
+      final g = _guests[key];
+      if (g != null && g.id == old) {
+        _guests.remove(key);
+        _guestLeft(g);
+      }
+    }
+    final box = _mail.remove(old);
+    if (box != null) {
+      for (final h in box) {
+        _held -= h.cost;
+        _unstore(h);
+      }
+    }
+    _say('${old.substring(0, 6)} moved');
+  }
+
+  /// [e] wrote to [old], which moved: told once on this connection, `{"moved": old, "move": statement}`.
+  void _toldMoved(_End e, String old) {
+    if (!e.toldMoved.add(old)) return;
+    final m = moves.statementOf(old);
+    if (m != null) _tell(e.ws, {'moved': old, 'move': m});
+  }
+
+  /// `{"dir": "move", "move": <statement>}` from a connection signed in as the statement's new id: the move handed to
+  /// the relay, before the app tells any device or friend (section 3). Answered `{"dir": "move", "ok": true, "o", "n",
+  /// "listed", "contested", "again"?}`, or `{"dir": "move", "ok": false, "err": why}`: `bad` (not a statement, or one
+  /// that doesn't check), `not yours` (this connection is not its new id), `late` (another move for the old id was taken
+  /// more than a day ago), `taken` (there is a move and a contest for it already).
+  void _moveSaid(_End e, Map said) {
+    final stmt = MoveStatement.check(said['move'], now: _now());
+    if (stmt == null) return _tell(e.ws, {'dir': 'move', 'ok': false, 'err': 'bad'});
+    if (stmt.n != e.id) return _tell(e.ws, {'dir': 'move', 'ok': false, 'err': 'not yours'});
+    final listed = accounts?.listedMove(stmt.o, stmt.d, e.device) ?? false;
+    final took = moves.take(stmt.json, listed: listed);
+    final entry = took.entry;
+    if (took.take == MoveTake.late || took.take == MoveTake.taken || took.take == MoveTake.bad || entry == null) {
+      return _tell(e.ws, {'dir': 'move', 'ok': false, 'err': took.take == MoveTake.bad ? 'bad' : took.take.name});
+    }
+    final first = entry.move.n == stmt.n;
+    _tell(e.ws, {'dir': 'move', 'ok': true, 'o': stmt.o, 'n': stmt.n, 'listed': first ? entry.listed : entry.contestListed, 'contested': entry.contested, if (took.take == MoveTake.repeat) 'again': true});
   }
 
   // --- rooms kept on one relay (federation.dart, FedConfig.roomHome) --------------------------------------------------
@@ -178,7 +293,9 @@ class Hub {
 
   /// On the rooms' relay: what a connection on the relay linked by link [link] said about rooms.
   void _guestSaid(int link, int u, String id, String device, Object data) {
-    if (!_hex(id, 32)) return;
+    // An identity that moved is never anyone here, whichever relay holds its connection: nothing it says of rooms is
+    // taken, so a near relay that hasn't heard of the move yet can't keep it in a circle's rooms through its link.
+    if (!_hex(id, 32) || moves.retired(id)) return;
     final key = '$link/$u';
     var e = _guests[key];
     if (e == null) {
@@ -319,8 +436,10 @@ class Hub {
       if (a == null) {
         _tell(e.ws, {'dir': 'err', 'about': said['dir'], 'err': 'This server keeps no accounts.'});
       } else {
-        a.said(e.id, said, e.tell);
+        a.said(e.id, said, e.tell, device: e.device);
       }
+    } else if (said['dir'] == 'move') {
+      _moveSaid(e, said);
     } else if (said['dir'] is String && InviteWords.dirs.contains(said['dir'])) {
       final w = words;
       if (w == null) {
@@ -1142,6 +1261,7 @@ class Hub {
 
   /// Loads what each part keeps on disk, and every ten minutes drops what has grown old here and in each of them.
   void start() {
+    moves.load();
     handles?.load();
     _loadV2();
     _loadPass();
@@ -1149,6 +1269,8 @@ class Hub {
     invites?.load();
     words?.load();
     accounts?.load();
+    // What a restart missed of a window closing: settled now, and every ten minutes after.
+    moves.settle();
     federation?.start();
     _roomChecker ??= Timer.periodic(const Duration(seconds: 30), (_) {
       final moved = checkRoomHome();
@@ -1156,6 +1278,8 @@ class Hub {
     });
     _sweeper ??= Timer.periodic(const Duration(minutes: 10), (_) {
       sweep();
+      moves.settle();
+      moves.save();
       handles?.sweep();
       accounts?.sweep();
       accounts?.save();
@@ -1184,6 +1308,7 @@ class Hub {
     _passSaver?.cancel();
     _passSaver = null;
     _passLog?.flushNow(standing: _passKnown.length, all: _allPass);
+    moves.save();
     handles?.save();
     invites?.save();
     words?.save();
@@ -1447,6 +1572,14 @@ class Hub {
         }
 
         if (key == null || sig == null || !_hex(id, 32) || nameOf(key) != id) return bad();
+        // An identity that moved: refused with the move, so an honest device of the person that was away learns of it,
+        // and a copied one is shut out (docs/COMPROMISE_RECOVERY.md in the app, section 4). Before the signature: the
+        // move is said to anyone who asks after the old id anyway.
+        if (moves.retired('$id')) {
+          _tell(socket, {'ok': false, 'err': 'moved', 'move': moves.statementOf('$id')});
+          socket.close(closedMoved, 'moved');
+          return;
+        }
         // A hub that asks for a pass phrase takes nothing without it, a look neither: looked at before the signature,
         // being far cheaper. None given is said so, and counts for nothing (an app not told the phrase yet tries again);
         // a wrong one costs its place, and strangers together ([passGuessesFree]). The keeper's own app isn't asked.
@@ -1667,6 +1800,12 @@ class Hub {
       final quiet = data[0] == toPeerQuiet;
       final seq = ByteData.sublistView(Uint8List.fromList(data.sublist(1, 5))).getUint32(0);
       final to = hexOf(data.sublist(5, 21));
+      // To an identity that moved: not kept, and the sender told (`nak` with `moved`, and the move once a connection).
+      if (moves.retired(to)) {
+        _tell(from.ws, {'nak': seq, 'err': 'moved'});
+        _toldMoved(from, to);
+        return;
+      }
       final frame = Uint8List.fromList([toPeer, ..._unhex(from.id), ...data.sublist(21)]);
       // To every device of theirs that is here (but the one sending it, where they write to themselves).
       final there = [for (final t in _here[to] ?? const <_End>[]) if (!identical(t, from) && t.ws.isOpen) t];
@@ -1685,7 +1824,11 @@ class Hub {
       final fed = federation;
       // `waiting`: it is kept on this relay until theirs is reached, not taken there yet (the app sends it again less
       // often meanwhile: what waits is each sender's own share).
-      if (fed != null && to != from.id && fed.pass(to, from.id, data.sublist(21), (here, [err]) => _tell(from.ws, err != null ? {'nak': seq, 'err': err} : {'ack': seq, 'here': here == true, 'fed': true, if (here == null) 'waiting': true}), place: from.place)) return;
+      if (fed != null && to != from.id && fed.pass(to, from.id, data.sublist(21), (here, [err]) {
+            _tell(from.ws, err != null ? {'nak': seq, 'err': err} : {'ack': seq, 'here': here == true, 'fed': true, if (here == null) 'waiting': true});
+            // Their relay said they moved, and the move with it (federation.dart, `retired`).
+            if (err == 'moved') _toldMoved(from, to);
+          }, place: from.place)) return;
       if (!_hold(to, quiet ? (Uint8List.fromList(frame)..[0] = toPeerQuiet) : frame, byDevice: to == from.id && from.device.isNotEmpty ? from.device : null)) {
         _tell(from.ws, {'nak': seq, 'err': 'full'});
         return;
@@ -1788,6 +1931,7 @@ class Hub {
   /// here is, under the same limits. True where a device took it, false where it is kept, null where there is no room.
   bool? deliver(String to, String from, List<int> packet) {
     if (!_hex(to, 32) || !_hex(from, 32) || packet.isEmpty || packet.length > maxPacket + 32) return null;
+    if (moves.retired(to) || moves.retired(from)) return null;
     final frame = Uint8List.fromList([toPeer, ..._unhex(from), ...packet]);
     final there = [for (final t in _here[to] ?? const <_End>[]) if (t.ws.isOpen) t];
     if (there.isNotEmpty) {
@@ -2118,6 +2262,9 @@ class _End {
   /// signs in), and the number it goes there under.
   bool atHome = false;
   int? awayAs;
+
+  /// The identities that moved this connection has been told of, once each ([Hub._toldMoved]).
+  final Set<String> toldMoved = {};
 }
 
 /// A connection on another relay, held by the rooms' relay as one of its own (Hub._guestSaid): what is said to it goes
