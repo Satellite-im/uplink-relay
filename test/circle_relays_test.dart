@@ -39,12 +39,18 @@ class MemLink {
     },
   );
 
-  /// A circle relay named [name], granted [disk] for [room] by the circle's owner [owner], keeping in [dir].
-  CircleStore relay(String name, Directory dir, {required String room, required String owner, required int disk, int? capacity, Hub? hub}) {
+  /// What each relay's hub keeps for each share besides chunks (history, held DMs), by relay and share.
+  final Map<String, Map<String, int>> other = {};
+
+  /// A circle relay named [name] with [disk] given, granted for [room] by the circle's owner [owner] and for
+  /// [alsoFor] besides, its disk divided by [shares], keeping in [dir].
+  CircleStore relay(String name, Directory dir, {required String room, required String owner, required int disk, Set<String> alsoFor = const {}, Map<String, int> shares = const {}, Hub? hub}) {
     final store = stores[name] = CircleStore(
       dir: Directory('${dir.path}/$name'),
-      capacity: () => capacity ?? CircleStore.filesShareOf(disk),
-      granted: (r) => r == room ? CircleStore.filesShareOf(disk) : null,
+      disk: () => disk,
+      circles: () => {room, ...alsoFor},
+      shares: () => shares,
+      otherUsed: (k) => other[name]?[k] ?? 0,
       keepCopy: hub?.keepCopy,
       holdCopy: hub?.holdCopy,
     );
@@ -159,10 +165,11 @@ void main() {
     mem.relay('cal', dir, room: circle, owner: maya.id, disk: 50 * mb);
     await boot();
     expect((await call('PUT', '/files/$space', as: maya, body: json({'circle': circle}))).json['quota'], 2 * mb, reason: 'not the owner: no circle taken');
-    expect((await open())['quota'], 2 * mb + (7 * mb + 14 * mb) ~/ 2);
+    expect((await open())['quota'], 2 * mb + 30 * mb ~/ 2, reason: 'each relay\'s whole disk is this circle\'s share');
     // Another circle's hash, without relays: back to its own.
     expect((await open(room: 'e' * 64))['quota'], 2 * mb);
-    expect((await open())['quota'], 2 * mb + 21 * mb ~/ 2);
+    expect((await open())['quota'], 2 * mb + 30 * mb ~/ 2);
+    expect(mem.sent.where((f) => f['t'] == 'chunk-room'), isNotEmpty, reason: 'the shares learnt from chunk-room');
   });
 
   test('with no link the store is as it was: a circle said is not even kept', () async {
@@ -174,7 +181,7 @@ void main() {
     await boot(linked: false);
   });
 
-  test('a file past the space\'s own share is placed on two relays, chunk by chunk, and read back whole and in part', () async {
+  test('a circle\'s files go on its relays first, two copies of each chunk, and are read back whole and in part', () async {
     final ana = mem.relay('ana', dir, room: circle, owner: owner.id, disk: 10 * mb);
     final ben = mem.relay('ben', dir, room: circle, owner: owner.id, disk: 10 * mb);
     final cal = mem.relay('cal', dir, room: circle, owner: owner.id, disk: 10 * mb);
@@ -182,16 +189,16 @@ void main() {
     await open();
     final small = bytes(1000);
     final keptHere = await upload(small);
-    expect(local(keptHere).existsSync(), isTrue, reason: 'within the space\'s own share: kept here');
-    expect(ana.used + ben.used + cal.used, 0);
+    expect(local(keptHere).existsSync(), isFalse, reason: 'on its circle\'s relays first, even within the space\'s own share');
+    expect(ana.used + ben.used + cal.used, 2 * small.length);
 
     final data = bytes(3 * Files.chunkBytes + 1234);
     final id = await upload(data);
     expect(local(id).existsSync(), isFalse, reason: 'placed, so let go here');
-    expect(ana.used + ben.used + cal.used, 2 * data.length, reason: 'every chunk on two relays');
+    expect(ana.used + ben.used + cal.used, 2 * (data.length + small.length), reason: 'every chunk on two relays');
     expect(ana.byRoom.keys.followedBy(ben.byRoom.keys).followedBy(cal.byRoom.keys).toSet(), {circle}, reason: 'counted by the circle\'s room hash');
     final puts = mem.sent.where((f) => f['t'] == 'chunk-put').toList();
-    expect(puts.length, 8);
+    expect(puts.length, 10);
     expect(puts.every((f) => f['room'] == circle), isTrue);
 
     final whole = await call('GET', '/files/$space/blobs/$id');
@@ -243,11 +250,11 @@ void main() {
   });
 
   test('full: relays without room leave the file here, and a store answers full past its share', () async {
-    // 1 MB granted (700 KB for chunks): a 2 MB file can't be placed.
+    // 1 MB given: a 2 MB file can't be placed.
     final ana = mem.relay('ana', dir, room: circle, owner: owner.id, disk: 1 * mb);
     await boot(spaceQuota: 1000);
     final info = await open();
-    expect(info['quota'], 1000 + 700000);
+    expect(info['quota'], 1000 + 1 * mb);
     final refused = await call('POST', '/files/$space/blobs', as: owner, body: json({'size': 2 * mb}));
     expect(refused.status, HttpStatus.insufficientStorage, reason: 'past even the grown limit');
 
@@ -257,18 +264,19 @@ void main() {
     expect(ana.used, data.length, reason: 'one relay: one copy');
 
     // Straight to the store: past the room's share, full; a chunk not matching its hash, full; another room, full.
-    final more = bytes(200000);
+    final more = bytes(500000);
     expect(ana.put(circle, hexOf(sha256(more)), more), ChunkStatus.full);
     expect(ana.put(circle, 'a' * 64, [1, 2, 3]), ChunkStatus.full);
     expect(ana.put('d' * 64, hexOf(sha256([1])), [1]), ChunkStatus.full);
-    expect(ana.answer({'t': 'chunk-room', 'id': 9, 'room': circle}), {'t': 'chunk-ans', 'id': 9, 'a': 'ok', 'left': 700000 - data.length});
+    expect(ana.answer({'t': 'chunk-room', 'id': 9, 'room': circle}), {'t': 'chunk-ans', 'id': 9, 'a': 'ok', 'left': 1 * mb - data.length, 'share': 1 * mb});
     expect(ana.answer({'t': 'chunk-room', 'id': 10, 'room': 'd' * 64}), {'t': 'chunk-ans', 'id': 10, 'a': 'full', 'left': 0});
     expect(ana.answer({'t': 'chunk-get', 'id': 11, 'room': circle, 'hash': 'f' * 64})?['a'], 'gone');
   });
 
   test('a file that can\'t go on every relay it needs stays here whole, and what was put is taken back', () async {
-    // Room enough by the grants, but Ana has no disk left of her own.
-    final ana = mem.relay('ana', dir, room: circle, owner: owner.id, disk: 10 * mb, capacity: Files.chunkBytes + 10);
+    // Room enough by the share, but Ana's hub keeps the circle's history in all but a chunk of it.
+    final ana = mem.relay('ana', dir, room: circle, owner: owner.id, disk: 10 * mb);
+    mem.other['ana'] = {circle: 10 * mb - Files.chunkBytes - 10};
     await boot(spaceQuota: 1000);
     await open();
     final data = bytes(2 * Files.chunkBytes);
@@ -302,14 +310,122 @@ void main() {
     expect(ana.put(circle, hexOf(sha256(c)), c), ChunkStatus.ok);
     expect(ana.put(circle, hexOf(sha256(c)), c), ChunkStatus.ok, reason: 'the same chunk again is no more room');
     expect(ana.used, 5000);
-    final again = CircleStore(dir: ana.dir, capacity: () => 10 * mb, granted: (r) => r == circle ? 7 * mb : null);
-    expect(again.usedBy(circle), 5000);
+    final again = CircleStore(dir: ana.dir, disk: () => 10 * mb, circles: () => {circle});
+    expect(again.chunksOf(circle), 5000);
     expect(again.get(circle, hexOf(sha256(c))).$2, c);
     again.dropRoom(circle);
     expect(again.used, 0);
     expect(again.get(circle, hexOf(sha256(c))).$1, ChunkStatus.gone);
     expect(again.del(circle, hexOf(sha256(c))), ChunkStatus.gone);
     await boot();
+  });
+
+  group('shares', () {
+    final a = roomHashOf('a1' * 16), b = roomHashOf('b2' * 16);
+    late MemLink link;
+    setUp(() async {
+      link = MemLink();
+      await boot();
+    });
+    List<int> chunk(int n) => bytes(n);
+    String h(List<int> c) => hexOf(sha256(c));
+
+    test('the disk is divided by the weights, missing ones counting 1, and each share is a ceiling once the others use theirs', () async {
+      final ana = link.relay('ana', dir, room: a, owner: owner.id, disk: 4 * mb, alsoFor: {b}, shares: {a: 3});
+      expect(ana.shareOf(a), 3 * mb);
+      expect(ana.shareOf(b), 1 * mb, reason: 'no weight: 1');
+      expect(ana.shareOf('c' * 64), 0, reason: 'no grant, no share');
+      for (var i = 0; i < 3; i++) {
+        final c = chunk(mb);
+        expect(ana.put(a, h(c), c), ChunkStatus.ok);
+      }
+      final c = chunk(mb);
+      expect(ana.put(b, h(c), c), ChunkStatus.ok);
+      final more = chunk(1000);
+      expect(ana.put(b, h(more), more), ChunkStatus.full, reason: 'past its share, and nothing left to borrow');
+      expect(ana.put(a, h(more), more), ChunkStatus.full);
+      expect(ana.left(b), 0);
+      expect(ana.byRoom, {a: 3 * mb, b: 1 * mb});
+      // History and held DMs come out of the same share.
+      final hub = Hub();
+      final kept = CircleStore(dir: Directory('${dir.path}/kept'), disk: () => 1000, circles: () => {b}, otherUsed: (_) => 900, keepCopy: hub.keepCopy);
+      final frame = [Hub.toRoom, ...unhex(circleRoom), ...unhex('ab' * 16), ...List.filled(200, 1)];
+      expect(kept.answer({'t': 'history-put', 'id': 1, 'room': b, 'name': circleRoom, 'token': token, 'at': DateTime.now().millisecondsSinceEpoch, 'frame': base64Encode(frame)})?['a'], 'full');
+      // The public's share, where the relay is shared with everyone.
+      final open = CircleStore(dir: Directory('${dir.path}/open'), disk: () => 900, circles: () => {a}, public: () => true, shares: () => {CircleStore.publicKey: 2});
+      expect(open.shareOf(CircleStore.publicKey), 600);
+      expect(open.shareOf(a), 300);
+    });
+
+    test('a share not used lends its room to the others', () async {
+      final ana = link.relay('ana', dir, room: a, owner: owner.id, disk: 4 * mb, alsoFor: {b});
+      expect(ana.shareOf(a), 2 * mb);
+      for (var i = 0; i < 3; i++) {
+        final c = chunk(mb);
+        expect(ana.put(a, h(c), c), ChunkStatus.ok, reason: 'chunk $i');
+      }
+      expect(ana.usedBy(a), 3 * mb, reason: 'a million bytes of b\'s share, borrowed');
+      expect(ana.left(a), 1 * mb);
+      expect(ana.answer({'t': 'chunk-room', 'id': 1, 'room': a}), {'t': 'chunk-ans', 'id': 1, 'a': 'ok', 'left': 1 * mb, 'share': 2 * mb}, reason: 'owes nothing while b doesn\'t ask');
+    });
+
+    test('reclaimed: a share asks for its room, the borrower owes it, and the official relay moves the borrowed chunks to another relay of the circle', () async {
+      final ana = mem.relay('ana', dir, room: a, owner: owner.id, disk: 4 * mb, alsoFor: {b});
+      final ben = mem.relay('ben', dir, room: a, owner: owner.id, disk: 10 * mb);
+      await relay.stop();
+      await boot(spaceQuota: 1000);
+      await open(room: a);
+      final data = bytes(3 * Files.chunkBytes);
+      final id = await upload(data);
+      expect(ana.chunksOf(a), data.length, reason: 'a copy of every chunk on Ana, past a\'s share of her disk');
+      expect(ben.chunksOf(a), data.length);
+      // Cal comes in after.
+      final cal = mem.relay('cal', dir, room: a, owner: owner.id, disk: 10 * mb);
+
+      // b needs its own room on Ana: refused while it is lent out, and a told what it owes.
+      final c = bytes(1500000);
+      expect(ana.put(b, h(c), c), ChunkStatus.full);
+      final owes = ana.roomOf(a);
+      expect(owes.left, 0);
+      expect(owes.over, 2 * mb - (4 * mb - data.length), reason: 'b\'s whole share less what is free');
+
+      await files.rebalance();
+      await files.settled();
+      expect(ana.chunksOf(a), Files.chunkBytes, reason: 'two chunks moved off: enough for what was owed');
+      expect(cal.chunksOf(a), 2 * Files.chunkBytes, reason: 'to the circle\'s relay that held neither');
+      expect(ana.roomOf(a).over, 0);
+      expect(ana.put(b, h(c), c), ChunkStatus.ok, reason: 'b has its room back');
+      mem.down.add('ben');
+      expect((await call('GET', '/files/$space/blobs/$id')).bytes, data, reason: 'every chunk still has two copies');
+    });
+
+    test('reclaimed with no other relay of the circle: the borrowed chunks come back to the official relay', () async {
+      final ana = mem.relay('ana', dir, room: a, owner: owner.id, disk: 4 * mb, alsoFor: {b});
+      // Its own 2 MB and a's 2 MB share on Ana: room for the file, which goes on Ana first.
+      await relay.stop();
+      await boot();
+      await open(room: a);
+      final data = bytes(3 * Files.chunkBytes);
+      final id = await upload(data);
+      expect(ana.chunksOf(a), data.length);
+      final c = bytes(1500000);
+      expect(ana.put(b, h(c), c), ChunkStatus.full);
+      await files.rebalance();
+      await files.settled();
+      expect(ana.chunksOf(a), Files.chunkBytes);
+      expect(ana.put(b, h(c), c), ChunkStatus.ok);
+      expect((await call('GET', '/files/$space/blobs/$id')).bytes, data);
+      // The two moved back are read here with Ana gone; the one left on her is not.
+      mem.down.add('ana');
+      final here = await call('GET', '/files/$space/blobs/$id', headers: {'range': 'bytes=0-${2 * Files.chunkBytes - 1}'});
+      expect(here.bytes, data.sublist(0, 2 * Files.chunkBytes));
+      // Deleting it lets go of the copies here too.
+      mem.down.remove('ana');
+      expect((await call('DELETE', '/files/$space/blobs/$id', as: owner)).status, HttpStatus.ok);
+      await files.settled();
+      expect(Directory('${dir.path}/files/$space/chunks').listSync(), isEmpty);
+      expect(ana.chunksOf(a), 0);
+    });
   });
 
   group('history and held DMs', () {

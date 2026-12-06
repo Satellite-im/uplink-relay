@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'sha256.dart';
@@ -40,6 +41,17 @@ String hubIdOfKey(String keyHex) {
 /// not reachable (`gone`).
 enum ChunkStatus { ok, full, gone }
 
+/// A circle relay's `chunk-room` answer for a share: [left], what it may still take; [share], its share of the disk
+/// (section 9, what the official relays count a space's extra room by); [over], how much of what that share borrowed
+/// it wants moved elsewhere now that another share has asked for its own room back.
+class ChunkRoom {
+  const ChunkRoom(this.status, {this.left = 0, this.share = 0, this.over = 0});
+  final ChunkStatus status;
+  final int left;
+  final int share;
+  final int over;
+}
+
 /// A circle relay holding a live grant for a circle's room, as the link knows it: its name (federation.dart's), the
 /// circle owner's hub id the grant names, and the disk the grant accepted.
 class CircleRelayOffer {
@@ -64,8 +76,9 @@ abstract class CircleRelayLink {
   /// `chunk-del`: forget it. `ok`, or `gone` where it wasn't there.
   Future<ChunkStatus> del(String relay, String room, String hash);
 
-  /// `chunk-room`: how many bytes of chunks it may still take for [room].
-  Future<(ChunkStatus, int)> room(String relay, String room);
+  /// `chunk-room`: how many bytes it may still take for [room], its share for [room], and how much of [room]'s chunks
+  /// it wants moved elsewhere ([ChunkRoom]).
+  Future<ChunkRoom> room(String relay, String room);
 
   /// `history-put`: keep [frame], kept by the room named [name] (`ro:` and its name for a read-only room; its token's
   /// hash [token]) at [at], as part of
@@ -77,7 +90,8 @@ abstract class CircleRelayLink {
 }
 
 /// The frames these are on the link (docs/CIRCLE_RELAYS.md, "Chunks"): a request `{"t": "chunk-put", "id": n, ...}`,
-/// answered `{"t": "chunk-ans", "id": n, "a": "ok"|"full"|"gone", "left"?: n, "bytes"?: base64}`. Bytes go as base64.
+/// answered `{"t": "chunk-ans", "id": n, "a": "ok"|"full"|"gone", "left"?: n, "share"?: n, "over"?: n, "bytes"?:
+/// base64}`. Bytes go as base64.
 class ChunkFrames {
   static Map<String, Object?> put(String room, String hash, List<int> bytes) => {'t': 'chunk-put', 'room': room, 'hash': hash, 'bytes': base64Encode(bytes)};
   static Map<String, Object?> get(String room, String hash) => {'t': 'chunk-get', 'room': room, 'hash': hash};
@@ -135,10 +149,10 @@ class FramedCircleRelayLink implements CircleRelayLink {
   Future<ChunkStatus> del(String relay, String room, String hash) async => ChunkFrames.statusOf(await _ask(relay, ChunkFrames.del(room, hash)));
 
   @override
-  Future<(ChunkStatus, int)> room(String relay, String room) async {
+  Future<ChunkRoom> room(String relay, String room) async {
     final a = await _ask(relay, ChunkFrames.room(room));
-    final left = a?['left'];
-    return (ChunkFrames.statusOf(a), left is int && left > 0 ? left : 0);
+    int n(Object? v) => v is int && v > 0 ? v : 0;
+    return ChunkRoom(ChunkFrames.statusOf(a), left: n(a?['left']), share: n(a?['share']), over: n(a?['over']));
   }
 
   @override
@@ -150,48 +164,65 @@ class FramedCircleRelayLink implements CircleRelayLink {
 }
 
 /// The circle relay's side: chunks of its circles' Files spaces on its disk, under `<dir>/<room hash>/<chunk hash>`,
-/// within its Files share ([capacity]) and each circle's ([granted]), counted by room hash; and the history and held
-/// DMs it is passed, handed to its own hub ([keepCopy], [holdCopy]).
+/// counted by room hash; and the history and held DMs it is passed, handed to its own hub ([keepCopy], [holdCopy]).
+///
+/// **Shares** (section 9; Matt, 2026-12-06: "divide the storage between public data, and the circles the relay is
+/// partnered with"). The disk the host gave ([disk]) is divided between the circles holding a live grant ([circles])
+/// and the public where the relay is shared with everyone ([public]), by the weights in limits.json's `shares`
+/// (missing ones count 1). Each share is the ceiling for its circle's chunks, history and held DMs together
+/// ([otherUsed] counts the last two): a share that isn't used lends its room to the others, until its owner asks for
+/// it ([_fits] finding the disk lent out); then each borrower is told in its `chunk-room` answer how much it owes
+/// (`over`), and is given no more until the official relays have moved that much of its chunks elsewhere.
 class CircleStore {
-  CircleStore({required this.dir, required this.capacity, required this.granted, this.keepCopy, this.holdCopy, this.diskOk});
+  CircleStore({required this.dir, required this.disk, required this.circles, this.shares, this.public, this.otherUsed, this.keepCopy, this.holdCopy, this.diskOk});
 
   final Directory dir;
 
-  /// The most its chunks may take in all: the Files share of the disk the host gave (70%, docs/CIRCLE_RELAYS.md,
-  /// "Limits"). Asked each time, so a limit changed in place takes at once.
-  final int Function() capacity;
+  /// The disk the host gave the relay (limits.json's `disk`), asked each time so a limit changed in place takes at once.
+  final int Function() disk;
 
-  /// What a circle's grant lets its chunks take ([filesShareOf] of the grant's `disk`), by the circle's room hash;
-  /// null where this relay holds no live grant for it.
-  final int? Function(String room) granted;
+  /// The room hashes of the circles this relay holds a live grant for.
+  final Iterable<String> Function() circles;
+
+  /// limits.json's `shares`: a weight by room hash, and [publicKey]'s.
+  final Map<String, int> Function()? shares;
+
+  /// Whether the relay is shared with everyone on Uplink (stage 7), which gives the public a share.
+  final bool Function()? public;
+
+  /// What else is kept for a share besides its chunks: its circle's history and held DMs on the relay's own hub.
+  final int Function(String key)? otherUsed;
 
   /// The relay's own hub keeping a room's frame, and holding a packet for someone (Hub.keepCopy, Hub.holdCopy); none
   /// where null, and those frames are answered `full`.
   final bool Function(String name, String token, Uint8List frame, DateTime at)? keepCopy;
   final bool Function(String to, Uint8List frame)? holdCopy;
 
-  /// False where the drive is within 5% of full (stage 1's check): no new chunk is taken.
+  /// False where the drive is within 5% of full (stage 1's check): nothing new is taken.
   final bool Function()? diskOk;
 
-  /// The share of a grant's disk a circle's chunks may take.
-  static int filesShareOf(int disk) => disk * 7 ~/ 10;
+  /// The public's share's key, in `shares` and in counts.
+  static const publicKey = 'public';
 
   final Map<String, int> _byRoom = {};
   int _used = 0;
   bool _loaded = false;
 
-  /// Bytes of chunks kept, in all and for [room].
+  /// Shares under their own size that asked for room and found it lent out: what they still lack is owed back.
+  final Set<String> _wanted = {};
+
+  /// Bytes of chunks kept, in all and for [key].
   int get used {
     _load();
     return _used;
   }
 
-  int usedBy(String room) {
+  int chunksOf(String key) {
     _load();
-    return _byRoom[room] ?? 0;
+    return _byRoom[key] ?? 0;
   }
 
-  /// Bytes of chunks kept by room hash, for the dashboard's count (usage.json's `byRoom.<hash>.disk`).
+  /// Bytes of chunks kept by share, for the dashboard's count (usage.json's `byRoom.<key>.disk`, with history and held).
   Map<String, int> get byRoom {
     _load();
     return Map.unmodifiable(_byRoom);
@@ -200,6 +231,7 @@ class CircleStore {
   static final _hex64 = RegExp(r'^[0-9a-f]{64}$');
   static final _hex32 = RegExp(r'^[0-9a-f]{32}$');
   static final _roomKey = RegExp(r'^(ro:)?[0-9a-f]{32}$');
+  static bool _isKey(String key) => key == publicKey || _hex64.hasMatch(key);
 
   File _file(String room, String hash) => File('${dir.path}/$room/$hash');
 
@@ -210,7 +242,7 @@ class CircleStore {
     if (!dir.existsSync()) return;
     for (final d in dir.listSync().whereType<Directory>()) {
       final room = d.uri.pathSegments.where((s) => s.isNotEmpty).last;
-      if (!_hex64.hasMatch(room)) continue;
+      if (!_isKey(room)) continue;
       for (final f in d.listSync().whereType<File>()) {
         final name = f.uri.pathSegments.last;
         if (!_hex64.hasMatch(name)) {
@@ -219,30 +251,93 @@ class CircleStore {
           continue;
         }
         final n = f.lengthSync();
-        _byRoom[room] = usedBy(room) + n;
+        _byRoom[room] = (_byRoom[room] ?? 0) + n;
         _used += n;
       }
     }
   }
 
-  /// How many bytes of chunks [room] may still have: its grant's share and the whole store's, whichever is less.
-  int left(String room) {
-    _load();
-    final g = granted(room);
-    if (g == null) return 0;
-    if (diskOk != null && !diskOk!()) return 0;
-    final l = [g - usedBy(room), capacity() - _used].reduce((a, b) => a < b ? a : b);
-    return l > 0 ? l : 0;
+  /// The shares there are now: each circle with a live grant, and the public where the relay is shared.
+  Set<String> get keys => {for (final c in circles()) if (_hex64.hasMatch(c)) c, if (public?.call() ?? false) publicKey};
+
+  int _weightOf(String key) {
+    final w = shares?.call()[key];
+    return w == null || w < 0 ? 1 : w;
+  }
+
+  /// What [key]'s share of the disk is: 0 where there is no such share.
+  int shareOf(String key) {
+    final ks = keys;
+    if (!ks.contains(key)) return 0;
+    final total = ks.fold<int>(0, (n, k) => n + _weightOf(k));
+    return total <= 0 ? 0 : disk() * _weightOf(key) ~/ total;
+  }
+
+  /// Everything kept for [key]: its chunks, history and held DMs.
+  int usedBy(String key) => chunksOf(key) + (otherUsed?.call(key) ?? 0);
+
+  /// The disk not used by any share.
+  int get free {
+    final ks = keys;
+    var all = used;
+    for (final k in ks) {
+      all += otherUsed?.call(k) ?? 0;
+    }
+    return max(0, disk() - all);
+  }
+
+  int _need(String key) => max(0, shareOf(key) - usedBy(key));
+
+  /// Room held back for shares that asked for their own (all but [except]); a share that has its room is let go.
+  int _reserved({String? except}) {
+    final ks = keys;
+    _wanted.removeWhere((k) => !ks.contains(k) || _need(k) == 0);
+    return _wanted.fold<int>(0, (n, k) => k == except ? n : n + _need(k));
+  }
+
+  /// How much room shares that asked for their own still lack beyond what is free: what borrowers owe back.
+  int get owed => max(0, _reserved() - free);
+
+  /// How much of what [key] borrowed it owes back now: the [owed] room, laid on the borrowers, the most over first.
+  int overOf(String key) {
+    var o = owed;
+    if (o == 0 || usedBy(key) <= shareOf(key)) return 0;
+    final borrowers = [for (final k in keys) if (usedBy(k) > shareOf(k)) k]..sort((a, b) => (usedBy(b) - shareOf(b)).compareTo(usedBy(a) - shareOf(a)));
+    for (final k in borrowers) {
+      final part = min(o, usedBy(k) - shareOf(k));
+      if (k == key) return part;
+      o -= part;
+      if (o == 0) return 0;
+    }
+    return 0;
+  }
+
+  /// How many bytes [key] may still have: the rest of its own share, or what is free and not asked back, whichever is
+  /// more; nothing while it owes.
+  int left(String key) {
+    if (!keys.contains(key) || (diskOk != null && !diskOk!())) return 0;
+    if (overOf(key) > 0) return 0;
+    return max(_need(key), max(0, free - _reserved(except: key)));
+  }
+
+  /// Whether [n] bytes more may be written for [key] now: from room free and not asked back by another share. Where
+  /// it would be its own share's room and that is lent out, the share asks for it back, and borrowers are told.
+  bool _fits(String key, int n) {
+    if (!keys.contains(key) || (diskOk != null && !diskOk!())) return false;
+    if (overOf(key) > 0) return false;
+    if (n <= free - _reserved(except: key)) return true;
+    if (n <= _need(key)) _wanted.add(key);
+    return false;
   }
 
   ChunkStatus put(String room, String hash, List<int> bytes) {
     _load();
-    if (!_hex64.hasMatch(room) || !_hex64.hasMatch(hash) || bytes.isEmpty) return ChunkStatus.full;
+    if (!_isKey(room) || !_hex64.hasMatch(hash) || bytes.isEmpty) return ChunkStatus.full;
     // Kept by its hash, so what comes must be what it is named by: a chunk is never one another could swap.
     if (hexOf(sha256(bytes)) != hash) return ChunkStatus.full;
     final f = _file(room, hash);
     if (f.existsSync()) return ChunkStatus.ok;
-    if (bytes.length > left(room)) return ChunkStatus.full;
+    if (!_fits(room, bytes.length)) return ChunkStatus.full;
     try {
       Directory('${dir.path}/$room').createSync(recursive: true);
       final part = File('${f.path}.part')..writeAsBytesSync(bytes, flush: true);
@@ -250,14 +345,14 @@ class CircleStore {
     } catch (_) {
       return ChunkStatus.full;
     }
-    _byRoom[room] = usedBy(room) + bytes.length;
+    _byRoom[room] = chunksOf(room) + bytes.length;
     _used += bytes.length;
     return ChunkStatus.ok;
   }
 
   (ChunkStatus, Uint8List?) get(String room, String hash) {
     _load();
-    if (!_hex64.hasMatch(room) || !_hex64.hasMatch(hash)) return (ChunkStatus.gone, null);
+    if (!_isKey(room) || !_hex64.hasMatch(hash)) return (ChunkStatus.gone, null);
     final f = _file(room, hash);
     try {
       return f.existsSync() ? (ChunkStatus.ok, f.readAsBytesSync()) : (ChunkStatus.gone, null);
@@ -268,7 +363,7 @@ class CircleStore {
 
   ChunkStatus del(String room, String hash) {
     _load();
-    if (!_hex64.hasMatch(room) || !_hex64.hasMatch(hash)) return ChunkStatus.gone;
+    if (!_isKey(room) || !_hex64.hasMatch(hash)) return ChunkStatus.gone;
     final f = _file(room, hash);
     if (!f.existsSync()) return ChunkStatus.gone;
     final n = f.lengthSync();
@@ -277,26 +372,30 @@ class CircleStore {
     } catch (_) {
       return ChunkStatus.gone;
     }
-    _forget(room, n);
+    final left = chunksOf(room) - n;
+    left > 0 ? _byRoom[room] = left : _byRoom.remove(room);
+    _used -= n;
     return ChunkStatus.ok;
   }
 
   /// Every chunk kept for [room], gone: its grant was withdrawn or the host turned the circle off (section 3).
   void dropRoom(String room) {
     _load();
-    if (!_hex64.hasMatch(room)) return;
+    if (!_isKey(room)) return;
     final d = Directory('${dir.path}/$room');
     try {
       if (d.existsSync()) d.deleteSync(recursive: true);
     } catch (_) {}
-    _used -= usedBy(room);
+    _used -= chunksOf(room);
     _byRoom.remove(room);
+    _wanted.remove(room);
   }
 
-  void _forget(String room, int n) {
-    final left = usedBy(room) - n;
-    left > 0 ? _byRoom[room] = left : _byRoom.remove(room);
-    _used -= n;
+  /// [key]'s `chunk-room` answer: `ok` with what it may still have (`left`), its share (`share`) and what it owes back
+  /// (`over`); `full` where it has no share here.
+  ChunkRoom roomOf(String key) {
+    if (!_isKey(key) || !keys.contains(key)) return const ChunkRoom(ChunkStatus.full);
+    return ChunkRoom(ChunkStatus.ok, left: left(key), share: shareOf(key), over: overOf(key));
   }
 
   /// The answer to a frame the link brought from an official relay (stage 3 hands it every frame of
@@ -325,17 +424,19 @@ class CircleStore {
       case 'chunk-del':
         return out(del(room, hash));
       case 'chunk-room':
-        final g = _hex64.hasMatch(room) ? granted(room) : null;
-        return g == null ? out(ChunkStatus.full, {'left': 0}) : out(ChunkStatus.ok, {'left': left(room)});
+        final r = roomOf(room);
+        return out(r.status, {'left': r.left, if (r.status == ChunkStatus.ok) 'share': r.share, if (r.over > 0) 'over': r.over});
       case 'history-put':
         final name = frame['name'], token = frame['token'], at = frame['at'], bytes = bytesOf(frame['frame']);
-        if (keepCopy == null || !_hex64.hasMatch(room) || granted(room) == null || name is! String || !_roomKey.hasMatch(name) || token is! String || !_hex64.hasMatch(token) || at is! int || bytes == null) {
+        if (keepCopy == null || !_hex64.hasMatch(room) || name is! String || !_roomKey.hasMatch(name) || token is! String || !_hex64.hasMatch(token) || at is! int || bytes == null) {
           return out(ChunkStatus.full);
         }
+        if (!_fits(room, bytes.length)) return out(ChunkStatus.full);
         return out(keepCopy!(name, token, bytes, DateTime.fromMillisecondsSinceEpoch(at, isUtc: true)) ? ChunkStatus.ok : ChunkStatus.full);
       case 'held-put':
         final to = frame['to'], bytes = bytesOf(frame['frame']);
-        if (holdCopy == null || !_hex64.hasMatch(room) || granted(room) == null || to is! String || !_hex32.hasMatch(to) || bytes == null) return out(ChunkStatus.full);
+        if (holdCopy == null || !_hex64.hasMatch(room) || to is! String || !_hex32.hasMatch(to) || bytes == null) return out(ChunkStatus.full);
+        if (!_fits(room, bytes.length)) return out(ChunkStatus.full);
         return out(holdCopy!(to, bytes) ? ChunkStatus.ok : ChunkStatus.full);
     }
     return null;

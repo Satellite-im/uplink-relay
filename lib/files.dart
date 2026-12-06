@@ -51,10 +51,11 @@ class Files {
   final FilesConfig config;
   final bool verbose;
 
-  /// The link to circle relays (circle_relays.dart; docs/CIRCLE_RELAYS.md, section 5): where a space is a circle's and
-  /// that circle has relays, the space may hold what they offer besides its own [FilesConfig.spaceQuota], and a
-  /// finished file past its own share is placed on them in chunks ([_place]), read back through the link as it is
-  /// downloaded ([_readPlaced]). Members upload and download here as ever. Nothing of it where null, as before.
+  /// The link to circle relays (circle_relays.dart; docs/CIRCLE_RELAYS.md, sections 5 and 9): where a space is a
+  /// circle's and that circle has relays, the space may hold their shares for the circle besides its own
+  /// [FilesConfig.spaceQuota], and each finished file is placed on them in chunks ([_place]) before this relay keeps
+  /// it, read back through the link as it is downloaded ([_readPlaced]), and moved off a relay that wants its room back
+  /// ([rebalance]). Members upload and download here as ever. Nothing of it where null, as before.
   final CircleRelayLink? circles;
 
   /// The most of one file each chunk placed on a circle relay holds.
@@ -65,6 +66,12 @@ class Files {
 
   /// Bytes of placed files by the circle's room hash, across its spaces.
   final Map<String, int> _placedIn = {};
+
+  /// Each circle relay's last `chunk-room` answer for a circle, by `<relay> <room hash>`, and when (ms).
+  final Map<String, ({ChunkRoom room, int at})> _rooms = {};
+
+  /// How long a `chunk-room` answer is taken as it was before the relay is asked again as a space opens.
+  static const roomsFor = Duration(minutes: 1);
 
   /// Files being placed now, for [settled].
   final Set<Future<void>> _placing = {};
@@ -191,7 +198,7 @@ class Files {
         }
         s.blobs.removeWhere((_, b) => b.done && !b.placed && !_blobFile(id, b.id).existsSync());
         _spaces[id] = s;
-        _used += s.used - _placedOf(s);
+        _used += s.used - _placedOf(s) + _keptChunksOf(s);
         final room = s.circle;
         if (room != null) _placedIn[room] = (_placedIn[room] ?? 0) + _placedOf(s);
       } catch (err) {
@@ -486,6 +493,7 @@ class Files {
         // signature to check); one that doesn't check out, or comes too often, is no reason to refuse the opening.
         if (said != null && _allowed(who.id)) _learn(s, who, said);
         _learnCircle(s, who, circle);
+        await _freshRooms(s);
         _touch(s);
         return _answer(r, HttpStatus.ok, _info(s));
       }
@@ -504,6 +512,7 @@ class Files {
       Directory('${_dirOf(id).path}/blobs').createSync(recursive: true);
       if (said != null) _learn(s, who, said);
       _learnCircle(s, who, circle);
+      await _freshRooms(s);
       _saveNow(s);
       _say('${id.substring(0, 6)} made');
       return _answer(r, HttpStatus.created, _info(s));
@@ -622,7 +631,7 @@ class Files {
           await _blobFile(s.id, b.id, part: true).rename(_blobFile(s.id, b.id).path);
           b.done = true;
           _saveNow(s);
-          _placeIfPast(s, b);
+          _placeOnCircle(s, b);
           return _answer(r, HttpStatus.ok, {'have': b.have, 'done': true});
         }
     }
@@ -855,33 +864,57 @@ class Files {
     return [for (final o in link.relaysFor(room)) if (o.owner == owner && o.disk > 0) o];
   }
 
-  /// What [s] may hold besides its own share: the Files share of what its circle's relays offer, over the copies each
-  /// chunk is placed in, less what the circle's other spaces have placed.
+  /// What [s] may hold besides its own share: its circle's relays' shares for the circle (each one's last `chunk-room`
+  /// answer, or its grant's disk until it has answered), over the copies each chunk is placed in, less what the
+  /// circle's other spaces have placed.
   int _extraOf(_Space s) {
     final relays = _relaysOf(s);
     if (relays.isEmpty) return 0;
-    final offered = relays.fold<int>(0, (n, o) => n + CircleStore.filesShareOf(o.disk)) ~/ min(copies, relays.length);
+    final offered = relays.fold<int>(0, (n, o) => n + (_rooms['${o.relay} ${s.circle}']?.room.share ?? o.disk)) ~/ min(copies, relays.length);
     final others = (_placedIn[s.circle] ?? 0) - _placedOf(s);
     return max(0, offered - others);
   }
 
-  /// Places [b], just finished, on [s]'s circle's relays where [s] now holds more here than its own share.
-  void _placeIfPast(_Space s, _Blob b) {
+  /// Asks [s]'s circle's relays for their room for the circle where the last answers are older than [roomsFor].
+  Future<void> _freshRooms(_Space s) async {
+    final link = circles, room = s.circle;
+    if (link == null || room == null) return;
+    final now = _now().millisecondsSinceEpoch;
+    await Future.wait([
+      for (final o in _relaysOf(s))
+        if (now - (_rooms['${o.relay} $room']?.at ?? 0) > roomsFor.inMilliseconds) _askRoom(o.relay, room),
+    ]);
+  }
+
+  /// [relay]'s `chunk-room` answer for [room], kept.
+  Future<ChunkRoom> _askRoom(String relay, String room) async {
+    final r = await circles!.room(relay, room);
+    if (r.status == ChunkStatus.ok) {
+      _rooms['$relay $room'] = (room: r, at: _now().millisecondsSinceEpoch);
+    } else {
+      _rooms.remove('$relay $room');
+    }
+    return r;
+  }
+
+  /// Places [b], just finished, on [s]'s circle's relays: a circle's files go on its own relays' shares first, and are
+  /// kept here only where they have no room (section 9).
+  void _placeOnCircle(_Space s, _Blob b) {
     if (circles == null || s.circle == null || b.placed) return;
-    if (s.used - _placedOf(s) <= _ownQuotaOf(s)) return;
     if (_relaysOf(s).isEmpty) return;
     _track(_place(s, b));
   }
 
   /// Puts [b]'s chunks on [s]'s circle's relays, each on [copies] of them where there are that many and they have room
-  /// ([CircleRelayLink.room]), the ones with most room first. Once every chunk is on at least one, the index is kept in
-  /// the blob and the file here is let go; otherwise what was put is taken back and the file stays here.
+  /// ([CircleRelayLink.room]; never one that wants its room back), the ones with most room first. Once every chunk is
+  /// on at least one, the index is kept in the blob and the file here is let go; otherwise what was put is taken back
+  /// and the file stays here.
   Future<void> _place(_Space s, _Blob b) async {
     final link = circles!, room = s.circle!;
     final left = <String, int>{};
     for (final o in _relaysOf(s)) {
-      final (status, n) = await link.room(o.relay, room);
-      if (status == ChunkStatus.ok && n > 0) left[o.relay] = n;
+      final r = await _askRoom(o.relay, room);
+      if (r.status == ChunkStatus.ok && r.over == 0 && r.left > 0) left[o.relay] = r.left;
     }
     if (left.isEmpty) return;
     final chunks = <_Chunk>[];
@@ -931,32 +964,140 @@ class Files {
     _say('${s.id.substring(0, 6)} placed ${b.id.substring(0, 6)} on ${{for (final c in chunks) ...c.relays}.length} circle relays');
   }
 
-  /// Lets go of placed [b]'s chunks on the relays holding them. The caller has taken it from [s].
-  void _unplace(_Space s, _Blob b) {
+  /// Where a chunk of a placed file moved back here is kept.
+  File _chunkFile(String space, String hash) => File('${dir.path}/$space/chunks/$hash');
+
+  /// How long chunk [i] of [b] is.
+  static int _chunkLength(_Blob b, int i) => min(chunkBytes, b.size - i * chunkBytes);
+
+  /// Bytes of [s]'s placed files' chunks moved back here (counted in the store's [used]).
+  int _keptChunksOf(_Space s) {
+    var n = 0;
+    for (final b in s.blobs.values) {
+      final chunks = b.chunks;
+      if (chunks == null) continue;
+      for (var i = 0; i < chunks.length; i++) {
+        if (chunks[i].relays.contains('')) n += _chunkLength(b, i);
+      }
+    }
+    return n;
+  }
+
+  /// Lets go of placed [b]'s chunks wherever they are held. The caller has taken it from [s]; [here]: whether the
+  /// store's count still holds the chunks kept here (a space removed whole has taken them off already).
+  void _unplace(_Space s, _Blob b, {bool here = true}) {
     final room = s.circle, chunks = b.chunks;
     if (room == null || chunks == null) return;
     final left = (_placedIn[room] ?? 0) - b.size;
     left > 0 ? _placedIn[room] = left : _placedIn.remove(room);
     final link = circles;
-    if (link == null) return;
-    for (final c in chunks) {
-      for (final relay in c.relays) {
-        _track(link.del(relay, room, c.hash).then((_) {}));
+    for (var i = 0; i < chunks.length; i++) {
+      for (final relay in chunks[i].relays) {
+        if (relay.isEmpty) {
+          if (here) _used -= _chunkLength(b, i);
+          try {
+            _chunkFile(s.id, chunks[i].hash).deleteSync();
+          } catch (_) {}
+        } else if (link != null) {
+          _track(link.del(relay, room, chunks[i].hash).then((_) {}));
+        }
       }
     }
   }
 
-  /// A chunk of a placed file, from the first of its relays that hands back what it is named by; null where none does.
-  Future<Uint8List?> _fetchChunk(_Space s, _Chunk c) async {
+  /// A chunk of a placed file, from the first of [from] (else its holders) that hands back what it is named by; null
+  /// where none does.
+  Future<Uint8List?> _fetchChunk(_Space s, _Chunk c, [List<String>? from]) async {
     final link = circles, room = s.circle;
-    if (link == null || room == null) return null;
-    for (final relay in c.relays) {
+    for (final relay in from ?? c.relays) {
       try {
-        final (status, bytes) = await link.get(relay, room, c.hash);
-        if (status == ChunkStatus.ok && bytes != null && hexOf(sha256(bytes)) == c.hash) return bytes;
+        Uint8List? bytes;
+        if (relay.isEmpty) {
+          final f = _chunkFile(s.id, c.hash);
+          if (f.existsSync()) bytes = await f.readAsBytes();
+        } else if (link != null && room != null) {
+          final (status, got) = await link.get(relay, room, c.hash);
+          if (status == ChunkStatus.ok) bytes = got;
+        }
+        if (bytes != null && hexOf(sha256(bytes)) == c.hash) return bytes;
       } catch (_) {}
     }
     return null;
+  }
+
+  /// Moves chunks off circle relays that want their room back (section 9): each relay holding a circle's chunks is
+  /// asked its room for the circle, and where it says it is `over`, that much of the circle's chunks on it go to
+  /// another of the circle's relays with room that doesn't hold them already, else back here, else (where another
+  /// copy is left) are only let go there. Run with every sweep.
+  Future<void> rebalance() async {
+    final link = circles;
+    if (link == null) return;
+    final holding = <String, Set<String>>{};
+    for (final s in _spaces.values) {
+      final room = s.circle;
+      if (room == null) continue;
+      for (final b in s.blobs.values) {
+        for (final c in b.chunks ?? const <_Chunk>[]) {
+          holding.putIfAbsent(room, () => {}).addAll(c.relays.where((r) => r.isNotEmpty));
+        }
+      }
+    }
+    for (final MapEntry(key: room, value: relays) in holding.entries) {
+      for (final relay in relays) {
+        final r = await _askRoom(relay, room);
+        if (r.status == ChunkStatus.ok && r.over > 0) await _moveOff(room, relay, r.over);
+      }
+    }
+  }
+
+  /// Moves at least [over] bytes of [room]'s chunks off [relay] (see [rebalance]).
+  Future<void> _moveOff(String room, String relay, int over) async {
+    final link = circles!;
+    var moved = 0;
+    for (final s in _spaces.values.where((s) => s.circle == room).toList()) {
+      final targets = [for (final o in _relaysOf(s)) if (o.relay != relay) o.relay];
+      for (final b in s.blobs.values.where((b) => b.placed).toList()) {
+        final chunks = b.chunks!;
+        for (var i = 0; i < chunks.length && moved < over; i++) {
+          final c = chunks[i];
+          if (!c.relays.contains(relay)) continue;
+          final n = _chunkLength(b, i);
+          String? to;
+          final bytes = await _fetchChunk(s, c, [relay, ...c.relays.where((r) => r != relay)]);
+          if (bytes != null) {
+            for (final t in targets.where((t) => !c.relays.contains(t))) {
+              final r = _rooms['$t $room']?.room ?? await _askRoom(t, room);
+              if (r.status != ChunkStatus.ok || r.over > 0 || r.left < n) continue;
+              if (await link.put(t, room, c.hash, bytes) == ChunkStatus.ok) {
+                _rooms['$t $room'] = (room: ChunkRoom(ChunkStatus.ok, left: r.left - n, share: r.share), at: _now().millisecondsSinceEpoch);
+                to = t;
+                break;
+              }
+              _rooms.remove('$t $room');
+            }
+            if (to == null && !c.relays.contains('') && _used + n <= config.total) {
+              try {
+                final f = _chunkFile(s.id, c.hash);
+                f.parent.createSync(recursive: true);
+                await f.writeAsBytes(bytes, flush: true);
+                _used += n;
+                to = '';
+              } catch (_) {}
+            }
+          }
+          // Nowhere to go and no other copy: it stays where it is.
+          if (to == null && c.relays.length < 2) continue;
+          if (s.removed || s.blobs[b.id] != b) break;
+          final at = c.relays.indexOf(relay);
+          to == null ? c.relays.removeAt(at) : c.relays[at] = to;
+          _track(link.del(relay, room, c.hash).then((_) {}));
+          moved += n;
+          _saveSoon(s);
+        }
+        if (moved >= over) return;
+      }
+    }
+    if (moved > 0) _say('moved $moved bytes of ${room.substring(0, 6)} off ${relay.substring(0, min(8, relay.length))}');
   }
 
   /// Bytes [start] to [end] of placed [b], fetched through the link a chunk at a time as they are sent. Where its first
@@ -1117,9 +1258,9 @@ class Files {
     _spaces.remove(s.id);
     s.removed = true;
     s.saver?.cancel();
-    _used -= s.used - _placedOf(s);
+    _used -= s.used - _placedOf(s) + _keptChunksOf(s);
     for (final b in s.blobs.values.where((b) => b.placed).toList()) {
-      _unplace(s, b);
+      _unplace(s, b, here: false);
     }
     try {
       _dirOf(s.id).deleteSync(recursive: true);
@@ -1147,6 +1288,7 @@ class Files {
     }
     final oldest = now.subtract(skew * 2).millisecondsSinceEpoch;
     _replays.removeWhere((_, at) => at < oldest);
+    if (circles != null) _track(rebalance());
   }
 }
 
@@ -1413,10 +1555,12 @@ class _Blob {
   }
 }
 
-/// One chunk of a file placed on circle relays: the SHA-256 of its bytes (what each relay keeps it by) and the relays
-/// holding it.
+/// One chunk of a file placed on circle relays: the SHA-256 of its bytes (what each relay keeps it by) and where it
+/// is held.
 class _Chunk {
   _Chunk(this.hash, this.relays);
   final String hash;
+
+  /// The circle relays holding it, by name; `''` for this relay, where it was moved back here ([Files.rebalance]).
   final List<String> relays;
 }
