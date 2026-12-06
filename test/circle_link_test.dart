@@ -39,6 +39,9 @@ void main() {
         'down': 0,
         'until': net.clock.add(Duration(minutes: (days * 24 * 60).round())).millisecondsSinceEpoch,
         'by': 'a' * 32,
+        'key': '02${'b' * 64}',
+        'roster': '',
+        'addr': 'ghost-relay://$relay?via=${Uri.encodeQueryComponent('wss://o.test/hub')}',
         'sig': 'c2ln',
       };
 
@@ -127,7 +130,7 @@ void main() {
       final link = net.made[o.url]!.last;
       final ana = Install();
       await ana.signIn(o);
-      ana.say({'dir': 'relay-withdraw', 'w': {'t': 'relay-withdraw', 'v': 1, 'relay': c.id, 'room': room('1'), 'by': 'a' * 32, 'at': 1, 'sig': 'c2ln'}});
+      ana.say({'dir': 'relay-withdraw', 'w': {'t': 'relay-withdraw', 'v': 1, 'relay': c.id, 'room': room('1'), 'by': 'a' * 32, 'key': '02${'b' * 64}', 'at': 1, 'sig': 'c2ln'}});
       await net.settle();
       expect(ana.said.last, {'dir': 'relay-withdraw', 'ok': true});
       expect(link.heard.whereType<Map>().where((m) => m['t'] == 'withdrawn').single['room'], room('1'));
@@ -135,7 +138,7 @@ void main() {
       // The circle relay shows the rest everywhere it stays.
       final shown = link.other.heard.whereType<Map>().where((m) => m['t'] == 'grants').last['grants'] as List;
       expect(shown.map((g) => (g as Map)['room']), [room('2')]);
-      ana.say({'dir': 'relay-withdraw', 'w': {'t': 'relay-withdraw', 'v': 1, 'relay': c.id, 'room': room('2'), 'by': 'a' * 32, 'at': 1, 'sig': 'c2ln'}});
+      ana.say({'dir': 'relay-withdraw', 'w': {'t': 'relay-withdraw', 'v': 1, 'relay': c.id, 'room': room('2'), 'by': 'a' * 32, 'key': '02${'b' * 64}', 'at': 1, 'sig': 'c2ln'}});
       await net.settle();
       expect(link.isOpen, isFalse);
     });
@@ -144,7 +147,7 @@ void main() {
       final o = TestRelay(net, 'o.test', seed: 1);
       final ana = Install();
       await ana.signIn(o);
-      ana.say({'dir': 'relay-withdraw', 'w': {'t': 'relay-withdraw', 'v': 1, 'relay': 'c' * 32, 'room': room('1'), 'by': 'a' * 32, 'at': 1, 'sig': 'c2ln'}});
+      ana.say({'dir': 'relay-withdraw', 'w': {'t': 'relay-withdraw', 'v': 1, 'relay': 'c' * 32, 'room': room('1'), 'by': 'a' * 32, 'key': '02${'b' * 64}', 'at': 1, 'sig': 'c2ln'}});
       await net.settle();
       expect(ana.said.where((m) => m['dir'] == 'relay-withdraw'), isEmpty);
     });
@@ -209,6 +212,18 @@ void main() {
       await start(c, [grant('f' * 32, room('1')), grant('f' * 32, room('2')), grant(c.id, room('3'))]);
       await net.pass(const Duration(seconds: 10));
       expect(answerTo(c, o).containsKey('standing'), isFalse);
+    });
+  });
+
+  group('a grant\'s shape', () {
+    test('it carries the signer\'s key, and an address with no Direct node', () {
+      final r = 'd' * 32;
+      expect(CircleGrant.shape(grant(r, room('1'))), isNotNull);
+      expect(CircleGrant.shape({...grant(r, room('1'))}..remove('key')), isNull, reason: 'no key');
+      expect(CircleGrant.shape({...grant(r, room('1')), 'key': 'ab'}), isNull, reason: 'not a key');
+      expect(CircleGrant.shape({...grant(r, room('1')), 'addr': 'ghost-relay://$r?n=abc&via=x'}), isNull, reason: 'a Direct node leads to a device');
+      expect(CircleGrant.shape({...grant(r, room('1')), 'addr': 'ghost-relay://${'e' * 32}?via=x'}), isNull, reason: 'another relay\'s address');
+      expect(CircleGrant.shape({...grant(r, room('1')), 'direct': 'node'}), isNotNull, reason: 'the fallback\'s, passed over here');
     });
   });
 

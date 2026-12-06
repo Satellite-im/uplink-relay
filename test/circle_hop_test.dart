@@ -52,6 +52,9 @@ void main() {
         'down': 0,
         'until': net.clock.add(const Duration(days: 90)).millisecondsSinceEpoch,
         'by': 'a' * 32,
+        'key': '02${'b' * 64}',
+        'roster': '',
+        'addr': 'ghost-relay://$relay?via=${Uri.encodeQueryComponent('wss://o.test/hub')}',
         'sig': 'c2ln',
       };
 

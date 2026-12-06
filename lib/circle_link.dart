@@ -27,6 +27,7 @@ class CircleGrant {
   final Map<String, Object?> json;
 
   static final _hex64 = RegExp(r'^[0-9a-f]{64}$');
+  static final _key = RegExp(r'^0[23][0-9a-f]{64}$');
   static final _hex32 = RegExp(r'^[0-9a-f]{32}$');
 
   /// The longest grant taken, written as JSON: the roster of an admin's grant is most of it.
@@ -40,6 +41,17 @@ class CircleGrant {
     if (m['t'] != 'relay-grant' || m['v'] != 1) return null;
     if (relay is! String || !_hex32.hasMatch(relay) || room is! String || !_hex64.hasMatch(room)) return null;
     if (until is! int || by is! String || !_hex32.hasMatch(by) || owner is! String || !_hex32.hasMatch(owner) || sig is! String) return null;
+    // The signer's key (33 bytes, hex), whose name is `by`: the verifier checks that.
+    final key = m['key'];
+    if (key is! String || !_key.hasMatch(key)) return null;
+    // How members reach it: `ghost-relay://<its name>?via=<official relay>`, never with a Direct node (`n=`). Its
+    // `direct`, where the host allowed one, is the fallback's alone (stage 5): hops never use it.
+    final addr = m['addr'];
+    if (addr != null) {
+      final u = addr is String ? Uri.tryParse(addr) : null;
+      if (u == null || u.scheme != 'ghost-relay' || u.host != relay || u.queryParameters.containsKey('n')) return null;
+    }
+    if (m.containsKey('direct') && m['direct'] is! String) return null;
     for (final k in const ['disk', 'up', 'down']) {
       if (m[k] is! int || (m[k] as int) < 0) return null;
     }
@@ -50,8 +62,10 @@ class CircleGrant {
   }
 }
 
-/// Whether [grant] is good for the relay named [relay] at [now]: signed by the circle's owner, or by an admin its
-/// roster's owner-signed chain names, for that relay, and not run out. The circle's room hash where it is, else null.
+/// Whether [grant] is good for the relay named [relay] at [now]: its `key`'s name is `by`, it is signed by that key, `by`
+/// is the circle's owner or an admin the `roster` names (its owner key's name is `owner`, its generation signed, and no
+/// older than the highest seen for the room), for that relay, and not run out. The circle's room hash where it is, else
+/// null. Stage 2's verifier (`circle_grants.dart`) keeps the generations it has seen.
 typedef GrantCheck = String? Function(Map grant, {required String relay, required DateTime now});
 
 /// Every grant refused: what an official relay checks with until stage 2's verifier is wired in (`circle_grants.dart`,
@@ -75,6 +89,8 @@ String? refuseWithdraws(Map withdraw, {required String relay}) => null;
 String? shapeOnlyWithdraws(Map withdraw, {required String relay}) {
   final room = withdraw['room'];
   if (withdraw['t'] != 'relay-withdraw' || withdraw['v'] != 1 || withdraw['relay'] != relay) return null;
+  final key = withdraw['key'];
+  if (key is! String || !CircleGrant._key.hasMatch(key)) return null;
   return room is String && CircleGrant._hex64.hasMatch(room) ? room : null;
 }
 
