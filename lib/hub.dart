@@ -1268,6 +1268,10 @@ class Hub {
         // A home record given or asked for, or a username on another relay (federation.dart). With federation off they
         // are answered as a relay from before answered them.
         federation!.said(e.id, said, e.tell, place: e.place);
+      } else if (federation != null && federation!.passes(said)) {
+        // A username, where this relay's are held by another of Uplink's relays (GHOST_DIR_VIA): passed on to it with the
+        // key this install proved here, and its answer told to the device that asked.
+        federation!.passDir(e.id, said, e.tell, key: handles?.provedKey(e.id), place: e.place);
       } else if (said['dir'] is String && Accounts.dirs.contains(said['dir'])) {
         // A `dir` message goes to the part that names it, tried in this order; any other is the handles' to answer.
         final a = accounts;

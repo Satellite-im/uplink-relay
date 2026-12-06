@@ -29,7 +29,7 @@ enum FedMode {
 /// What federation reads from the server's environment (bin/relay.dart); every one has a default, and the default is
 /// off.
 class FedConfig {
-  const FedConfig({this.mode = FedMode.off, this.allow = const {}, this.block = const {}, this.publicHub = '', this.via = '', this.packetsAMinute = 1200, this.bytesADay = 512 << 20, this.lookupsAnHour = 600, this.ports = const {}, this.plain = false, this.standingOpen = false, this.standing = const {}, this.keep = const [], this.problems = const []});
+  const FedConfig({this.mode = FedMode.off, this.allow = const {}, this.block = const {}, this.publicHub = '', this.via = '', this.packetsAMinute = 1200, this.bytesADay = 512 << 20, this.lookupsAnHour = 600, this.ports = const {}, this.plain = false, this.standingOpen = false, this.standing = const {}, this.keep = const [], this.dirVia = '', this.dirFor = const [], this.problems = const []});
 
   /// Reads `GHOST_FED`, the other `GHOST_FED_*` settings and `GHOST_PUBLIC_HUB` from [env]. Nothing typed wrong stops
   /// the relay: it is read as its default or passed over, and said in [problems].
@@ -116,6 +116,26 @@ class FedConfig {
         problems.add('GHOST_FED_KEEP: "$part" is not a hub\'s address or a host, and is passed over');
       }
     }
+    // The one username directory (see [dirVia]).
+    final dirFor = <String>[];
+    for (final part in said('GHOST_DIR_FOR').split(',').map((p) => p.trim()).where((p) => p.isNotEmpty)) {
+      final url = canonicalHub(part.contains('://') ? part : 'wss://$part/hub');
+      if (url != null && url.endsWith('/hub')) {
+        if (!dirFor.contains(url)) dirFor.add(url);
+      } else {
+        problems.add('GHOST_DIR_FOR: "$part" is not a hub\'s address or a host, and is passed over');
+      }
+    }
+    var dirVia = '';
+    final via = said('GHOST_DIR_VIA');
+    if (via.isNotEmpty) {
+      final url = canonicalHub(via.contains('://') ? via : 'wss://$via/hub');
+      if (url != null && url.endsWith('/hub')) {
+        dirVia = url;
+      } else {
+        problems.add('GHOST_DIR_VIA: "$via" is not a hub\'s address or a host, and is passed over');
+      }
+    }
     return FedConfig(
       mode: mode,
       allow: names('GHOST_FED_ALLOW'),
@@ -131,6 +151,8 @@ class FedConfig {
       standingOpen: standingOpen,
       standing: standing,
       keep: keep,
+      dirVia: dirVia,
+      dirFor: dirFor,
       problems: problems,
     );
   }
@@ -178,6 +200,15 @@ class FedConfig {
   /// the link is down, never closed for being idle, and pinged ([Federation.mesh]). This relay's own address among
   /// them is passed over.
   final List<String> keep;
+
+  /// One username directory for Uplink's official relays (docs/USERNAME_DIRECTORY.md in the app; Matt, 2026-12-06:
+  /// "All official relays should work together in a mesh so usernames are not suffixed"). [dirVia]
+  /// (`GHOST_DIR_VIA`), a hub's address: the relay that holds this one's usernames; `claim`, `release`, `name` and
+  /// `whois` are passed on to it over the link this one keeps with it, and its answers passed back. [dirFor]
+  /// (`GHOST_DIR_FOR`): the relays whose people's usernames this one holds, by their hubs' addresses; only these may
+  /// pass them on. Both empty: this relay keeps its own usernames, as every relay did before.
+  final String dirVia;
+  final List<String> dirFor;
 
   /// What in the environment could not be read, in words, for the keeper to see as the relay starts.
   final List<String> problems;
@@ -1212,7 +1243,7 @@ class Federation {
       ask.sent = true;
       ask.q = ++link.seq;
       link.asked[ask.q] = ask;
-      _tell(link, {'fed': 'whois', 'q': ask.q, 'name': ask.name});
+      _tell(link, ask.dir != null ? {'fed': 'dir', 'q': ask.q, 'said': ask.dir} : {'fed': 'whois', 'q': ask.q, 'name': ask.name});
       link.used = now;
     }
     if (peer.pausedUntil != null && now.isBefore(peer.pausedUntil!)) return;
@@ -1847,7 +1878,121 @@ class Federation {
             peer.asks.removeWhere((a) => a.done);
           }
         }
+      case 'dir':
+        final q = m['q'];
+        if (q is! int) return;
+        final asked = m['said'];
+        if (asked is Map) return _dirFromRelay(link, q, asked);
+        // Its answer to one this relay passed on.
+        link.asked.remove(q)?.answer(m);
+        for (final peer in _peers.values) {
+          peer.asks.removeWhere((a) => a.done);
+        }
     }
+  }
+
+  // --- the one username directory (FedConfig.dirVia, FedConfig.dirFor) --------------------------------------------
+
+  /// The username messages passed on to the one directory.
+  static const dirMessages = {'claim', 'release', 'name', 'whois'};
+
+  /// How long a holder the directory named is remembered here, to answer `whois` with while it can't be reached.
+  static const dirRemembered = Duration(hours: 1);
+  final Map<String, ({Map<String, Object?> answer, DateTime at})> _dirSeen = {};
+
+  /// Whether what an app said goes to the one directory: this relay's usernames are held there, and it is one of
+  /// [dirMessages] (a `whois` with `at` asks a relay by name, as before: [takes]).
+  bool passes(Map said) => on && config.dirVia.isNotEmpty && !_isSelfUrl(config.dirVia) && dirMessages.contains(said['dir']) && !(said['dir'] == 'whois' && said['at'] is String);
+
+  /// Passes [said], from the install [asker] signed in here, on to the one directory, with the key it proved here
+  /// ([key]) and its home record where this relay holds one, and tells it the answer. While the directory can't be
+  /// reached: a `whois` is answered with what it said in the last [dirRemembered], else `none` and `why: down`; a
+  /// claim, a release or a `name` is refused, never taken here, so no two people come to hold one name.
+  void passDir(String asker, Map said, void Function(Map<String, Object?>) tell, {String? key, String place = ''}) {
+    final dir = said['dir'] as String;
+    final name = said['name'];
+    final tidy = name is String && Handles.goodName(name) ? Handles.tidyName(name) : null;
+    void down() {
+      if (dir == 'whois') {
+        final seen = tidy == null ? null : _dirSeen[tidy];
+        if (seen != null && _now().difference(seen.at) < dirRemembered) return tell(seen.answer);
+        return tell({'dir': 'whois', 'name': tidy ?? name, 'none': true, 'why': 'down'});
+      }
+      tell({'dir': 'err', 'about': dir, 'err': "Uplink's usernames can't be reached just now. Try again in a moment."});
+    }
+
+    if (dir == 'whois' && tidy == null) return tell({'dir': 'whois', 'name': name, 'none': true});
+    final url = config.dirVia;
+    if (_stopped || _deadNow(url)) return down();
+    var peer = _peers['u:$url'];
+    if (peer == null) {
+      peer = _peerAt(url);
+      if (peer == null) return down();
+    }
+    if (_refusedNow(peer) || peer.asks.length >= asksWaiting) return down();
+    final body = <String, Object?>{
+      'dir': dir,
+      'from': asker,
+      'name': ?tidy,
+      'key': ?key,
+      'home': ?homes.of(asker)?.toJson(),
+    };
+    peer.asks.add(_Ask(tidy ?? '', _now(), (m) {
+      final ans = m['ans'];
+      if (ans is! Map) return down();
+      final out = Map<String, Object?>.from(ans);
+      if (out['dir'] == 'whois' && out['id'] is String && out['key'] is String) {
+        // Their record, where the directory gave one that is theirs: kept here too, so a packet to them can be routed.
+        final rec = out['home'];
+        if (rec is Map && rec['a'] == out['id'] && rec['k'] == out['key']) {
+          final took = _takeRecord(rec, from: 'relay:u:$url', perHour: checksAnHour * 10);
+          if (took != 'kept' && took != 'held') out.remove('home');
+        } else {
+          out.remove('home');
+        }
+        if (tidy != null) {
+          _dirSeen[tidy] = (answer: out, at: _now());
+          while (_dirSeen.length > 5000) {
+            _dirSeen.remove(_dirSeen.keys.first);
+          }
+        }
+      }
+      tell(out);
+    }, dir: body));
+    peer.lastUsed = _now();
+    _pump(peer);
+  }
+
+  /// A username message one of [FedConfig.dirFor] passed on for one of its people: answered here, as if they had said
+  /// it to this relay, and the answer sent back on [link]. Taken only from a relay at an address named in
+  /// [FedConfig.dirFor] (seen at that address itself); the key must be the one their name is made from; and where a
+  /// home record of theirs is known (given with it, or held here), it must name that relay, as a packet from them
+  /// must ([_speaksFor]).
+  void _dirFromRelay(_Link link, int q, Map said) {
+    void answer(Map<String, Object?> m) => _tell(link, {'fed': 'dir', 'q': q, 'ans': m});
+    final dir = said['dir'], from = said['from'];
+    if (dir is! String || !dirMessages.contains(dir)) return;
+    final h = _handles;
+    if (h == null || link.url == null || !config.dirFor.contains(link.url)) {
+      return answer({'dir': 'err', 'about': dir, 'err': 'This relay keeps no usernames for yours.'});
+    }
+    if (from is! String || !FedConfig._relayName.hasMatch(from)) return answer({'dir': 'err', 'about': dir, 'err': 'bad'});
+    link.used = _now();
+    final key = said['key'];
+    String? proved;
+    if (key is String) {
+      try {
+        final k = base64Decode(key);
+        if (P256.isKey(k) && Hub.nameOf(k) == from) proved = key;
+      } catch (_) {}
+    }
+    final rec = said['home'];
+    if (rec is Map && rec['a'] == from) _takeRecord(rec, from: 'relay:u:${link.url}', perHour: checksAnHour * 10);
+    if ((dir == 'claim' || dir == 'release') && homes.of(from) != null && !_speaksFor(link, from)) {
+      return answer({'dir': 'err', 'about': dir, 'err': 'Your relay does not speak for you here. Connect again, then try.'});
+    }
+    final asked = <String, Object?>{'dir': dir, 'name': ?said['name']};
+    unawaited(h.said(from, asked, (m) => answer(dir == 'whois' ? withHome(m) : m), dir == 'claim' ? proved : null));
   }
 
   /// A packet another relay passed here: `[5][number][to][from][packet]`, or `[6]` with the name of a relay linked
@@ -2224,8 +2369,12 @@ class _Out {
 
 /// A username asked of another relay.
 class _Ask {
-  _Ask(this.name, this.at, this._answer);
+  _Ask(this.name, this.at, this._answer, {this.dir});
   final String name;
+
+  /// A username message passed on to the one directory ([FedConfig.dirVia]): sent as `fed: dir` with it, in place of
+  /// a `whois` for [name].
+  final Map<String, Object?>? dir;
   final DateTime at;
   final void Function(Map) _answer;
 
