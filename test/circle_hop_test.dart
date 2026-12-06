@@ -144,6 +144,22 @@ void main() {
     expect(utf8.decode(sent, allowMalformed: true), isNot(contains('X-Forwarded-For')));
   });
 
+  test('the link lost and dialled again (behind CGNAT), hops reach the circle relay again', () async {
+    final o = TestRelay(net, 'o.test', seed: 1, circles: true, grantCheck: shapeOnlyGrants);
+    final oPort = await serve(o);
+    final c = await circleRelay('c.test', o, [room('1')], seed: 7);
+    await serve(c);
+    final through = await bridge(Uri.parse('ws://127.0.0.1:$oPort/hop?relay=${c.id}'), []);
+    expect(((await helloThrough(through))['relay'] as Map)['id'], c.id);
+    final dials = net.made[o.url]!.length;
+    net.made[o.url]!.last.mute();
+    for (var i = 0; i < 4; i++) {
+      await net.pass(const Duration(seconds: 15));
+    }
+    expect(net.made[o.url]!.length, dials + 1);
+    expect(((await helloThrough(through))['relay'] as Map)['id'], c.id);
+  });
+
   test('a relay that isn\'t linked as a circle relay, or a name that isn\'t a relay\'s, is not hopped to', () async {
     final o = TestRelay(net, 'o.test', seed: 1, circles: true, grantCheck: shapeOnlyGrants);
     final oPort = await serve(o);

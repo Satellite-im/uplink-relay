@@ -3,6 +3,9 @@ import 'dart:io';
 
 import 'package:ghost_relay/circle_link.dart';
 import 'package:ghost_relay/federation.dart';
+import 'package:ghost_relay/hub.dart';
+import 'package:ghost_relay/manage_link.dart';
+import 'package:ghost_relay/p256.dart';
 import 'package:test/test.dart';
 
 import 'fed_support.dart';
@@ -178,6 +181,116 @@ void main() {
       await net.pass(const Duration(seconds: 10));
       expect([o.fed.linkedWith(c.id), p.fed.linkedWith(c.id)], [true, true]);
       expect(answerTo(c, p)['standing'], 'circle');
+    });
+  });
+
+  group('behind CGNAT', () {
+    test('nothing reaches in: the circle relay has no address, and only ever dials out', () async {
+      final o = official('o.test');
+      final c = circleRelay('c.test', o);
+      await start(c, [grant(c.id, room('1'))]);
+      expect(net.hubs.keys, [o.url], reason: 'nobody can dial the circle relay');
+      expect(net.dialled.toSet(), {o.url});
+      expect(o.fed.linkedWith(c.id), isTrue);
+    });
+
+    test('its link to the official relay is pinged every 20 seconds, and answered', () async {
+      final o = official('o.test');
+      final c = circleRelay('c.test', o);
+      await start(c, [grant(c.id, room('1'))]);
+      final link = net.made[o.url]!.last;
+      final before = link.other.heard.whereType<Map>().where((m) => m.containsKey('ping')).length;
+      for (var i = 0; i < 6; i++) {
+        await net.pass(const Duration(seconds: 20));
+      }
+      expect(link.other.heard.whereType<Map>().where((m) => m.containsKey('ping')).length - before, inInclusiveRange(5, 6));
+      expect(link.heard.whereType<Map>().where((m) => m.containsKey('pong')), isNotEmpty);
+    });
+
+    test('a link gone quiet without a word (an address changed, CGNAT forgot it) is dialled again, its grants shown again', () async {
+      final o = official('o.test');
+      final c = circleRelay('c.test', o);
+      await start(c, [grant(c.id, room('1'))]);
+      final old = net.made[o.url]!.last;
+      final dials = net.made[o.url]!.length;
+      old.mute();
+      for (var i = 0; i < 4; i++) {
+        await net.pass(const Duration(seconds: 15));
+      }
+      expect(net.made[o.url]!.length, dials + 1, reason: 'dialled again by itself');
+      expect(helloOf(c, o)['grants'], isNotEmpty);
+      expect(answerTo(c, o)['standing'], 'circle');
+      expect([o.fed.linkedWith(c.id), c.fed.linkedWith(o.id)], [true, true]);
+    });
+
+    test('dropped, it is dialled again as well', () async {
+      final o = official('o.test');
+      final c = circleRelay('c.test', o);
+      await start(c, [grant(c.id, room('1'))]);
+      net.cut(o.url);
+      await net.pass(const Duration(seconds: 6));
+      expect(answerTo(c, o)['standing'], 'circle');
+    });
+  });
+
+  group('managing it from another device', () {
+    late TestRelay o, c;
+    late Install ana;
+    final device = someBytes(32);
+    String hex(List<int> b) => [for (final x in b) x.toRadixString(16).padLeft(2, '0')].join();
+    final deviceKey = hex(P256.publicOf(device));
+    var n = 0;
+
+    /// A request signed by [scalar], as the paired device's app makes one.
+    Map<String, Object?> request(String op, {List<int>? scalar, String? relay, int? at, String? nonce, Map body = const {}}) {
+      final s = scalar ?? device;
+      final m = <String, Object?>{'op': op, 'body': body, 'relay': relay ?? c.id, 'at': at ?? net.clock.millisecondsSinceEpoch, 'n': nonce ?? (++n).toRadixString(16).padLeft(32, '0'), 'key': hex(P256.publicOf(s))};
+      return {...m, 'sig': base64Encode(P256.sign(s, utf8.encode(canonicalJson(m)), someBytes(32)))};
+    }
+
+    Future<Map> ask(Map<String, Object?> m) async {
+      ana.say({'dir': 'relay-manage', 'relay': c.id, 'm': m});
+      for (var i = 0; i < 10; i++) {
+        await net.settle();
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+      return ana.said.lastWhere((x) => x['dir'] == 'relay-manage');
+    }
+
+    setUp(() async {
+      o = official('o.test');
+      final data = Directory('${dir.path}/c-data')..createSync();
+      File('${data.path}/managers.json').writeAsStringSync(jsonEncode({'managers': [deviceKey]}));
+      c = TestRelay(net, 'c.test', seed: 7, public: false, via: o.url, grantsFile: '${dir.path}/c.test.json', dataDir: data);
+      c.fed.manage.handler = (op, body) async => {'ok': true, 'op': op, 'up': 1234};
+      ana = Install();
+      await ana.signIn(o);
+      await start(c, [grant(c.id, room('1'))]);
+    });
+
+    test('a signed request goes over the link and its answer comes back, signed by the relay', () async {
+      final m = request('stats');
+      final back = await ask(m);
+      expect(back['a'], {'ok': true, 'op': 'stats', 'up': 1234});
+      final rkey = unhex(back['rkey'] as String);
+      expect(Hub.nameOf(rkey), c.id, reason: 'the key is the relay\'s own');
+      expect(P256.verify(rkey, ManageDoor.answerMessage(back['a'] as Map, m['n'] as String, c.id), base64Decode(back['rsig'] as String)), isTrue);
+    });
+
+    test('a key that isn\'t paired, a changed request, another relay\'s, an old one or one seen before is refused', () async {
+      expect((await ask(request('stats', scalar: someBytes(32))))['a'], {'ok': false, 'err': 'not a manager'});
+      expect((await ask({...request('pause'), 'op': 'resume'}))['a'], {'ok': false, 'err': 'bad signature'});
+      expect((await ask(request('stats', relay: 'e' * 32)))['a'], {'ok': false, 'err': 'not this relay'});
+      expect((await ask(request('stats', at: net.clock.subtract(const Duration(minutes: 6)).millisecondsSinceEpoch)))['a'], {'ok': false, 'err': 'old'});
+      final once = request('stats');
+      expect((await ask(once))['a'], containsPair('ok', true));
+      expect((await ask(once))['a'], {'ok': false, 'err': 'seen'});
+    });
+
+    test('a relay not linked here is down', () async {
+      ana.say({'dir': 'relay-manage', 'relay': 'e' * 32, 'm': request('stats')});
+      await net.settle();
+      expect(ana.said.last, {'dir': 'relay-manage', 'relay': 'e' * 32, 'ok': false, 'err': 'down'});
     });
   });
 

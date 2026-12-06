@@ -51,9 +51,14 @@ class MemSocket implements HubSocket {
   @override
   Stream<Object?> get incoming => _incoming.stream;
 
+  /// Whether the way between the two ends has gone, as CGNAT forgetting it does: nothing gets through either way, and
+  /// neither end is told.
+  bool muted = false;
+  void mute() => muted = other.muted = true;
+
   @override
   void add(Object data) {
-    if (!_open || !other._open) return;
+    if (!_open || !other._open || muted) return;
     final carried = data is String ? data : Uint8List.fromList(data as List<int>);
     Object read = carried;
     if (carried is String) {

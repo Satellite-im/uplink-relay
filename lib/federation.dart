@@ -12,6 +12,7 @@ import 'handles.dart';
 import 'home_record.dart';
 import 'hop_link.dart';
 import 'hub.dart';
+import 'manage_link.dart';
 import 'p256.dart';
 import 'sha256.dart';
 
@@ -349,6 +350,18 @@ class Federation {
     this.homes.load();
     if (config.grantsFile.isNotEmpty) _grantsFile = CircleGrantsFile(File(config.grantsFile))..reload(most: config.circleLimits.grantsEach);
   }
+
+  /// On a relay with no address: requests from its paired devices, over the official relays (manage_link.dart). Its
+  /// managers are `managers.json` in the data folder.
+  late final ManageDoor manage = ManageDoor(managersFile: dataDir == null ? null : File('${dataDir!.path}/managers.json'), now: _now);
+
+  /// On an official relay: requests passed to relays with no address and not answered yet, by their number.
+  final Map<int, ({_Link link, void Function(Map<String, Object?>) tell, DateTime at})> _managing = {};
+  int _manageSeq = 0;
+
+  /// How long an app waits for a managed relay's answer, and how many wait at once.
+  static const manageWithin = Duration(seconds: 15);
+  static const manageMost = 256;
 
   /// How a circle relay's grant is checked, and a withdraw of one (circle_link.dart): stage 2's verifier once it is
   /// wired in; until then every one is refused, so circles turned on link none.
@@ -751,6 +764,24 @@ class Federation {
   /// What a link says besides federation's own (`"t"`): on an official relay, a circle relay's grants as they are now
   /// and a hop it opens; on a circle relay, a hop for it and a grant withdrawn.
   void _circleSaid(_Link link, Map m) {
+    // Managing a relay with no address: a request from the official relay it dialled, and the answer back.
+    if (m['t'] == 'manage' && link.outbound && config.publicHub.isEmpty && (link.isVia || _kept(link))) {
+      final q = m['q'];
+      if (q is! int) return;
+      final req = m['m'];
+      unawaited(manage.answer(req, id).then((a) {
+        final n = req is Map && req['n'] is String ? req['n'] as String : '';
+        _tell(link, {'t': 'manage-back', 'q': q, 'a': a, 'rkey': hexOf(key), 'rsig': base64Encode(_sign(ManageDoor.answerMessage(a, n, id)))});
+      }));
+      return;
+    }
+    if (m['t'] == 'manage-back') {
+      final waiting = _managing[m['q']];
+      if (waiting == null || !identical(waiting.link, link) || m['a'] is! Map) return;
+      _managing.remove(m['q']);
+      waiting.tell({'dir': 'relay-manage', 'relay': link.id, 'a': m['a'], 'rkey': m['rkey'], 'rsig': m['rsig']});
+      return;
+    }
     if (!_carriesHops(link)) return;
     switch (m['t']) {
       case 'grants' when link.circle:
@@ -901,7 +932,27 @@ class Federation {
 
   /// Whether what an app said is a withdraw of a circle relay's grant, for this relay to take: only where circles are
   /// on.
-  bool takesWithdraw(Map said) => config.circles && said['dir'] == 'relay-withdraw';
+  bool takesWithdraw(Map said) => config.circles && (said['dir'] == 'relay-withdraw' || said['dir'] == 'relay-manage');
+
+  /// A request for the relay named in [said] from a device that manages it (manage_link.dart): passed over that relay's
+  /// link, newest first, and its answer given to [tell]; `down` where it isn't linked here or doesn't answer in time.
+  void manageFromApp(Map said, void Function(Map<String, Object?>) tell) {
+    final relay = said['relay'];
+    void no(String why) => tell({'dir': 'relay-manage', 'relay': ?(relay is String ? relay : null), 'ok': false, 'err': why});
+    if (relay is! String || said['m'] is! Map) return no('bad');
+    if (_managing.length >= manageMost) return no('busy');
+    _Link? link;
+    for (final l in _links.reversed) {
+      if (l.id == relay && !l.outbound && l.wantsStay && l.socket.isOpen) {
+        link = l;
+        break;
+      }
+    }
+    if (link == null) return no('down');
+    final q = _manageSeq = (_manageSeq + 1) & 0x7fffffff;
+    _managing[q] = (link: link, tell: tell, at: _now());
+    _tell(link, {'t': 'manage', 'q': q, 'm': said['m']});
+  }
 
   /// A withdraw of a circle relay's grant (by its host, the circle's owner or an admin), as an app gives it: where it
   /// checks out, that relay's grant for the circle is let go here, the relay is told, and a link left with none is
@@ -1241,6 +1292,10 @@ class Federation {
 
   /// How often a link this relay keeps ([FedConfig.keep]) is pinged.
   static const pingEvery = Duration(seconds: 20);
+
+  /// A circle relay's link to an official relay that has said nothing for this long (two pings unanswered, and some)
+  /// is closed and dialled again: a home connection's address changed, or CGNAT forgot it.
+  static const quietFor = Duration(seconds: 50);
 
   /// Whether [link] is with one of the relays this one keeps linked ([FedConfig.keep]).
   bool _kept(_Link link) => link.url != null && config.keep.contains(link.url);
@@ -2079,7 +2134,7 @@ class Federation {
     try {
       socket.add(jsonEncode({'ok': true, 'fed': 1, 'id': id, 'key': base64Encode(key), 'sig': base64Encode(sign), if (standing) 'stay': true, if (circle) 'standing': 'circle'}));
     } catch (_) {}
-    final link = _Link(socket, theirs, k, url, _now(), outbound: false, standing: standing, circle: circle);
+    final link = _Link(socket, theirs, k, url, _now(), outbound: false, standing: standing, circle: circle)..wantsStay = url == null && stay;
     if (circle) {
       for (final old in _circleLinks.where((l) => l.id == theirs).toList()) {
         old.socket.close(1000, 'again');
@@ -2220,6 +2275,7 @@ class Federation {
   /// Something a linked relay said: a packet passed here (binary, [_took]), its answer to one sent it (`ack` or `nak`,
   /// [_answered]), a ping, a record it gives (`fed: home`), or a username asked or answered (`fed: whois`).
   void _heard(_Link link, Object? data) {
+    link.heardAt = _now();
     // Far past anything a link carries: not a relay that keeps the rules, and nothing more is read from it.
     if ((data is List<int> && data.length > Hub.maxPacket + 256) || (data is String && data.length > 65536)) {
       link.socket.close(WebSocketStatus.messageTooBig, 'too big');
@@ -2534,6 +2590,30 @@ class Federation {
     }
     if (on) _lookAtGrants(now);
     hops.tick();
+    // A circle relay (or one managed from another device) behind CGNAT: its links to the official relays pinged, so
+    // CGNAT keeps them, and one gone quiet closed, to be dialled again below (grants shown again in its hello).
+    if (on && config.publicHub.isEmpty && (_circle || manage.managers.isNotEmpty) && !_stopped) {
+      for (final link in _links.toList()) {
+        if (!link.outbound || !(link.isVia || _kept(link))) continue;
+        if (now.difference(link.heardAt) >= quietFor) {
+          _say('link with ${link.id.substring(0, 6)} went quiet: dialling again');
+          link.socket.close(1000, 'quiet');
+          _lost(link);
+          continue;
+        }
+        if (link.isVia && !_kept(link) && (link.pingAt == null || now.difference(link.pingAt!) >= pingEvery)) {
+          link.pingAt = now;
+          link.pingSent = now.millisecondsSinceEpoch;
+          _tell(link, {'ping': link.pingSent});
+        }
+      }
+    }
+    for (final e in _managing.entries.toList()) {
+      if (now.difference(e.value.at) >= manageWithin || !e.value.link.socket.isOpen) {
+        _managing.remove(e.key);
+        e.value.tell({'dir': 'relay-manage', 'relay': e.value.link.id, 'ok': false, 'err': 'down'});
+      }
+    }
     // The relay this one stays linked to: dialled whenever the link is not up.
     if (on && config.via.isNotEmpty && !_stopped) {
       final via = _peerAt(config.via);
@@ -2678,6 +2758,13 @@ class _Link implements HopWire {
 
   /// On the circle relay: the relay it dialled said it stays as one (`"standing": "circle"`).
   bool circleStays = false;
+
+  /// It dialled with no address and asked to stay (whether or not it may): requests from its managers go over it.
+  bool wantsStay = false;
+
+  /// When it last said anything: a circle relay's link quiet for [Federation.quietFor] is taken for dead (behind
+  /// CGNAT a link can go without either end being told) and dialled again.
+  late DateTime heardAt = used;
 
   /// Its number among the links this program made: what the hub knows it by for the rooms it holds for another relay.
   final int n;
