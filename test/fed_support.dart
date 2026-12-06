@@ -10,6 +10,7 @@ import 'package:ghost_relay/handles.dart';
 import 'package:ghost_relay/home_record.dart';
 import 'package:ghost_relay/hub.dart';
 import 'package:ghost_relay/p256.dart';
+import 'package:ghost_relay/public_relays.dart';
 import 'package:test/test.dart';
 
 /// A hub's answer to a sign-in without its clock ("now", and "since" it started, said with every sign-in: relay/lib/hub.dart),
@@ -121,7 +122,7 @@ class FakeNet {
   final Map<String, Completer<void>> held = {};
 
   /// What a relay is given to dial with.
-  Future<HubSocket> dial(Uri url) async {
+  Future<HubSocket> dial(Uri url, {String from = ''}) async {
     dialled.add('$url');
     final wait = held['$url'];
     if (wait != null) await wait.future;
@@ -129,7 +130,7 @@ class FakeNet {
     if ((hub == null && played == null) || down.contains('$url')) throw const SocketException('nothing answers there');
     final (mine, theirs) = MemSocket.pair();
     (made['$url'] ??= []).add(mine);
-    played == null ? hub!.attach(theirs) : played(theirs);
+    played == null ? hub!.attach(theirs, from: from) : played(theirs);
     return mine;
   }
 
@@ -160,13 +161,13 @@ class FakeNet {
 class TestRelay {
   /// [shipped] makes every limit not named the one the relay ships with, where the default here is generous for what
   /// a test is not about: a test of a contest for a shared allowance asks for it.
-  TestRelay(this.net, this.host, {FedMode mode = FedMode.open, Set<String> allow = const {}, Set<String> block = const {}, bool public = true, String via = '', bool standingOpen = false, Set<String> standing = const {}, List<String> keep = const [], String dirVia = '', List<String> dirFor = const [], String roomHome = '', int seed = 1, int? packetsAMinute, int? bytesADay, int? lookupsAnHour, int? queuePackets, int? queueBytes, int? queuedBytes, int? maxLinks, int? maxPeers, int? checksAnHour, int? checksASecond, int? hellosAMinute, int? recordsAMinute, int? newRelaysAnHour, int? dialsAMinute, int? retriesAMinute, int? lookBacksAMinute, Directory? dataDir, int? maxOwn, int? maxOthers, int heldBytes = 96 << 20, bool fed = true, bool shipped = false, Directory? hubData}) {
+  TestRelay(this.net, this.host, {FedMode mode = FedMode.open, Set<String> allow = const {}, Set<String> block = const {}, bool public = true, String via = '', bool standingOpen = false, Set<String> standing = const {}, List<String> keep = const [], String dirVia = '', List<String> dirFor = const [], String roomHome = '', int seed = 1, int? packetsAMinute, int? bytesADay, int? lookupsAnHour, int? queuePackets, int? queueBytes, int? queuedBytes, int? maxLinks, int? maxPeers, int? checksAnHour, int? checksASecond, int? hellosAMinute, int? recordsAMinute, int? newRelaysAnHour, int? dialsAMinute, int? retriesAMinute, int? lookBacksAMinute, Directory? dataDir, int? maxOwn, int? maxOthers, int heldBytes = 96 << 20, bool fed = true, bool shipped = false, Directory? hubData, PublicConfig share = const PublicConfig(), this.place = ''}) {
     const d = FedConfig();
     int pick(int? given, int generous, int ships) => given ?? (shipped ? ships : generous);
     this.fed = Federation(
       dataDir: dataDir,
-      config: FedConfig(mode: mode, allow: allow, block: block, publicHub: public ? url : '', via: via, packetsAMinute: packetsAMinute ?? d.packetsAMinute, bytesADay: bytesADay ?? d.bytesADay, lookupsAnHour: lookupsAnHour ?? d.lookupsAnHour, standingOpen: standingOpen, standing: standing, keep: keep, dirVia: dirVia, dirFor: dirFor, roomHome: roomHome),
-      dial: net.dial,
+      config: FedConfig(mode: mode, allow: allow, block: block, publicHub: public ? url : '', via: via, packetsAMinute: packetsAMinute ?? d.packetsAMinute, bytesADay: bytesADay ?? d.bytesADay, lookupsAnHour: lookupsAnHour ?? d.lookupsAnHour, standingOpen: standingOpen, standing: standing, keep: keep, dirVia: dirVia, dirFor: dirFor, roomHome: roomHome, public: share),
+      dial: (u) => net.dial(u, from: place),
       guard: DialGuard(now: net.now, dialsAMinute: pick(dialsAMinute, 1000, 30), retriesAMinute: pick(retriesAMinute, 1000, 30), lookBacksAMinute: pick(lookBacksAMinute, 1000, 10)),
       now: net.now,
       random: Random(seed),
@@ -190,6 +191,9 @@ class TestRelay {
 
   final FakeNet net;
   final String host;
+
+  /// Where its dials come from, as the hub it dials counts places (an address; '' for none).
+  final String place;
   late final Federation fed;
   late final Handles handles;
   late final Hub hub;
@@ -329,7 +333,7 @@ class HandRelay {
   /// address. What it is answered: the relay's yes or no, or `{"closed": true}` where it only closed. [sayId], [sayKey],
   /// [signWith], [signedFor], [signedUrl], [signedNonce], [signedDialled] and [signedStay] say or sign something other
   /// than the truth.
-  Future<Map> link(TestRelay to, {String? url, bool stay = false, List<int>? signWith, String? sayId, List<int>? sayKey, String? signedFor, String? signedUrl, List<int>? signedNonce, String? signedDialled, bool? signedStay}) async {
+  Future<Map> link(TestRelay to, {String? url, bool stay = false, List<int>? signWith, String? sayId, List<int>? sayKey, String? signedFor, String? signedUrl, List<int>? signedNonce, String? signedDialled, bool? signedStay, bool public = false, String from = ''}) async {
     final (mine, theirs) = MemSocket.pair();
     socket = mine;
     final first = Completer<Map>(), second = Completer<Map>();
@@ -349,13 +353,13 @@ class HandRelay {
     }, onDone: () {
       if (!second.isCompleted) second.complete({'closed': true});
     });
-    to.hub.attach(theirs);
+    to.hub.attach(theirs, from: from);
     hello = await first.future;
     c = someBytes(32);
     final theirs_ = (hello['relay'] as Map?)?['id'] as String? ?? '00' * 16;
     dialled = to.url;
     final sig = P256.sign(signWith ?? scalar, Federation.dialBytes(nonce: signedNonce ?? unhex(hello['hello'] as String), dialler: id, answerer: signedFor ?? theirs_, c: c, dialled: signedDialled ?? dialled, url: signedUrl ?? url ?? '', stay: signedStay ?? stay), someBytes(32));
-    mine.add(jsonEncode({'fed': 1, 'id': sayId ?? id, 'key': base64Encode(sayKey ?? key), 'sig': base64Encode(sig), 'url': ?url, 'c': [for (final b in c) b.toRadixString(16).padLeft(2, '0')].join(), if (stay) 'stay': true}));
+    mine.add(jsonEncode({'fed': 1, 'id': sayId ?? id, 'key': base64Encode(sayKey ?? key), 'sig': base64Encode(sig), 'url': ?url, 'c': [for (final b in c) b.toRadixString(16).padLeft(2, '0')].join(), if (stay) 'stay': true, if (public) 'public': true}));
     return answer = await second.future.timeout(const Duration(seconds: 5));
   }
 

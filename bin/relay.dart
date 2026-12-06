@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:ghost_relay/accounts.dart';
 import 'package:ghost_relay/bounty.dart';
 import 'package:ghost_relay/federation.dart';
+import 'package:ghost_relay/public_relays.dart';
 import 'package:ghost_relay/feedback.dart';
 import 'package:ghost_relay/files.dart';
 import 'package:ghost_relay/rewards.dart';
@@ -132,6 +133,9 @@ Future<void> _main(List<String> args) async {
   // open or list; off there is no federation at all (no key made, no record kept, the hub exactly as before).
   final fedConfig = FedConfig.fromEnvironment(env);
   final federation = fedConfig.mode == FedMode.off ? null : Federation(dataDir: data, config: fedConfig, verbose: verbose);
+  // Sharing with everyone on Uplink (public_relays.dart; GHOST_FED_SHARE_PUBLIC=on, set by the app from limits.json's
+  // "public"): what the official relays give it is kept in public/ in the data folder, within GHOST_FED_PUBLIC_DISK.
+  if (federation != null && fedConfig.public.share) federation.publicStore = PublicStore(capacity: fedConfig.public.disk, dir: Directory('${data.path}/public'));
   if (federation == null) {
     for (final p in fedConfig.problems) {
       stderr.writeln('relay: $p');

@@ -1432,7 +1432,7 @@ class Hub {
         if (fed != null && fed.on && hello != null && hello['fed'] == 1) {
           waiting.cancel();
           _nonces.remove(number);
-          link = fed.incoming(socket, hello, nonce);
+          link = fed.incoming(socket, hello, nonce, from: from);
           return;
         }
         List<int>? key, sig;

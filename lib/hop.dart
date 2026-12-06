@@ -50,6 +50,13 @@ class Hop {
   final HopLookup _lookup;
   final DateTime Function() _now;
 
+  /// Two hops, for someone who asked for them (`/hop?to=<host>&hops=2`; docs/CIRCLE_RELAYS.md in the app, section 8):
+  /// carries [ws] on to [host] through a public relay and the official relay at [host] (federation.dart,
+  /// [Federation.secondHopVia]), the public relay seeing neither this device's address nor where it goes in the end.
+  /// True where it was carried; false where no public relay could be had now. Set where stage 3's hops over links are
+  /// wired in; until then a second hop is refused (503), never quietly made a single one.
+  Future<bool> Function(String host, WebSocket ws)? secondHop;
+
   static const mostEach = 16, mostAMinute = 60, mostAtOnce = 2000;
 
   /// The longest WebSocket message taken from an app: a TCP read's worth, with room.
@@ -93,6 +100,9 @@ class Hop {
     final place = Hub.clientOf(request.connectionInfo?.remoteAddress, request.headers.value('x-forwarded-for'));
     if ((_open[place] ?? 0) >= mostEach || !_mayOpen(place)) return refuse(HttpStatus.tooManyRequests);
     if (_running >= mostAtOnce) return refuse(HttpStatus.serviceUnavailable);
+    final hops = request.uri.queryParameters['hops'];
+    if (hops != null && hops != '1' && hops != '2') return refuse(HttpStatus.badRequest);
+    if (hops == '2') return _twoHops(request, host, place);
     final address = await _publicAddressOf(host);
     if (address == null) return refuse(HttpStatus.badGateway);
     final Socket out;
@@ -110,6 +120,30 @@ class Hop {
     _running++;
     try {
       await _carry(ws, out);
+    } finally {
+      _running--;
+      final left = (_open[place] ?? 1) - 1;
+      if (left <= 0) {
+        _open.remove(place);
+      } else {
+        _open[place] = left;
+      }
+    }
+  }
+
+  /// A hop asked for with a second ([secondHop]): refused where there is none to be had.
+  Future<void> _twoHops(HttpRequest request, String host, String place) async {
+    final second = secondHop;
+    if (second == null) {
+      request.response.statusCode = HttpStatus.serviceUnavailable;
+      return request.response.close();
+    }
+    final ws = await upgradeGuarded(request, most: messageMost, first: messageMost);
+    if (ws == null) return;
+    _open[place] = (_open[place] ?? 0) + 1;
+    _running++;
+    try {
+      if (!await second(host, ws)) await ws.close(4503, 'no second hop').catchError((_) {});
     } finally {
       _running--;
       final left = (_open[place] ?? 1) - 1;
