@@ -6,6 +6,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'accounts.dart';
+import 'circle_relays.dart';
 import 'federation.dart';
 import 'handles.dart';
 import 'held_store.dart';
@@ -67,7 +68,7 @@ import 'ws_door.dart';
 /// - **What it does not carry:** a call's sound and picture. Those go between the phones directly (or through a
 ///   media relay); the hub carries only what sets a call up.
 class Hub {
-  Hub({DateTime Function()? now, this.verbose = false, Random? random, this.heldBytes = 1 << 30, this.maxConnections = 20000, this.handles, this.pushes, this.invites, this.accounts, this.words, this.turn = const TurnConfig(), List<String> helpers = const [], this.federation, Iterable<String> names = const [], this.dataDir, this.maxSignsV2 = 200000, this.newV2AnHour = 30, this.newV2AnHourAll = 5000, WireBudget? wire, this.oldAppHold = const Duration(minutes: 2), this.heldRefusalsMost = 1000, this.keepHeld = false, this.roomKeepBytes = 2 << 30, String? pass, String? passSalt, this.passGuessesFree = 5, this.passWaitFirst = const Duration(minutes: 1), this.passWaitMost = const Duration(hours: 1), this.passGuessesAll = 200, this.hosted = false, this.trustsProxy = true, this.hops = false, this.onion, Moves? moves, this.heldDir})
+  Hub({DateTime Function()? now, this.verbose = false, Random? random, this.heldBytes = 1 << 30, this.maxConnections = 20000, this.handles, this.pushes, this.invites, this.accounts, this.words, this.turn = const TurnConfig(), List<String> helpers = const [], this.federation, Iterable<String> names = const [], this.dataDir, this.maxSignsV2 = 200000, this.newV2AnHour = 30, this.newV2AnHourAll = 5000, WireBudget? wire, this.oldAppHold = const Duration(minutes: 2), this.heldRefusalsMost = 1000, this.keepHeld = false, this.roomKeepBytes = 2 << 30, String? pass, String? passSalt, this.passGuessesFree = 5, this.passWaitFirst = const Duration(minutes: 1), this.passWaitMost = const Duration(hours: 1), this.passGuessesAll = 200, this.hosted = false, this.trustsProxy = true, this.hops = false, this.onion, Moves? moves, this.heldDir, this.circles})
       : _now = now ?? DateTime.now,
         _started = (now ?? DateTime.now)(),
         _random = random ?? Random.secure(),
@@ -504,7 +505,7 @@ class Hub {
   /// What [e] said about rooms, done here: join, a read-only room's newer admin list, leave, look, unlook.
   void _roomSaid(_End e, Map said) {
     if (said.containsKey('join')) {
-      _join(e, said['join'], said['token'], said['ro'] is Map ? said['ro'] as Map : null, said['after']);
+      _join(e, said['join'], said['token'], said['ro'] is Map ? said['ro'] as Map : null, said['after'], said['circle']);
     } else if (said.containsKey('anchor')) {
       // A read-only room's admin list, newer than the one it was joined with (an admin made or taken away).
       final name = said['anchor'];
@@ -708,6 +709,9 @@ class Hub {
   /// (`GHOST_HUB_KEEP_HELD=1`): it puts sealed packets, and who each is for and from, on the server's disk for up to
   /// [holdFor]. Off, or with no [dataDir], nothing is written and everything is as it was.
   final bool keepHeld;
+  /// What this relay passes on to circle relays (circle_relays.dart, docs/CIRCLE_RELAYS.md section 5): what a circle's
+  /// rooms keep, and packets held for someone from someone they share a circle with. Nothing where null, as before.
+  final CircleCopies? circles;
   late final HeldStore? _store = keepHeld && (heldDir != null || dataDir != null) ? HeldStore(heldDir ?? Directory('${dataDir!.path}/held')) : null;
 
   /// Where the held store is kept, where not under [dataDir] (`held/`): a circle relay's history on the drive its host
@@ -1118,7 +1122,7 @@ class Hub {
   /// Adds [frame] to what the room kept under [name] keeps. A room whose token changed (another [hash]) starts again
   /// with nothing, so what was kept under the old token is never handed to holders of the new one. [loaded]: one read
   /// back from the store ([keepHeld]), kept again under the same limits and not written again.
-  void _keep(String name, String hash, Uint8List frame, {_Held? loaded}) {
+  void _keep(String name, String hash, Uint8List frame, {_Held? loaded, DateTime? at}) {
     var box = _kept[name];
     if (box == null || box.hash != hash) {
       if (box != null) {
@@ -1127,8 +1131,10 @@ class Hub {
       }
       box = _kept[name] = (hash: hash, frames: <_Held>[]);
     }
-    final h = loaded ?? _Held(frame, _now());
+    final h = loaded ?? _Held(frame, at ?? _now());
     if (loaded == null) h.seq = _mayStore ? _store?.addKept(name, hash, h.at, frame) ?? 0 : 0;
+    // A copy for the room's circle's relays; never one this relay was itself passed ([keepCopy]).
+    if (loaded == null && at == null) circles?.kept(name, hash, frame, h.at);
     box.frames.add(h);
     _keptBytes += frame.length;
     var bytes = box.frames.fold<int>(0, (n, h) => n + h.frame.length);
@@ -1976,7 +1982,29 @@ class Hub {
     // Their app is closed: woken where it can be (an iPhone's push; an Android phone looks for itself). Not for a
     // quiet one, which has nothing to read ([toPeerQuiet]).
     if (!h.quiet) pushes?.held(to);
+    // Held on the relays of a circle the two share as well, where there are any (circle_relays.dart).
+    if (!h.quiet && byDevice == null && frame[0] == toPeer) circles?.held(to, frame, h.at);
     return true;
+  }
+
+  /// A room's frame an official relay passed this circle relay as its copy of a circle's history (circle_relays.dart):
+  /// kept as the room kept it, at the time it was kept there, under the same limits, and handed to a device that joins
+  /// the room here with its token as anything this relay kept is. [key] is the room's name (`ro:` and its name for a
+  /// read-only room).
+  bool keepCopy(String key, String token, Uint8List frame, DateTime at) {
+    final name = key.startsWith('ro:') ? key.substring(3) : key;
+    if (!_hex(name, 32) || !_hex(token, 64) || frame.length < 17 || frame.length > maxPacket + 64) return false;
+    if (frame[0] != toRoom && frame[0] != toRoomReaction) return false;
+    if (_now().difference(at) > roomKeepFor) return false;
+    _keep(key, token, frame, at: at);
+    return true;
+  }
+
+  /// A packet an official relay passed this circle relay to hold for [to] as well (circle_relays.dart): `[1][from, 16
+  /// bytes][the packet]`, held as one from a connection here is.
+  bool holdCopy(String to, Uint8List frame) {
+    if (!_hex(to, 32) || frame.length < 18 || frame.length > maxPacket + 32 || frame[0] != toPeer) return false;
+    return _hold(to, frame);
   }
 
   /// A packet another relay passed here for [to], as from [from] (federation.dart, which has checked that relay speaks
@@ -2032,7 +2060,7 @@ class Hub {
   /// `bad anchor` (a read-only room whose name is not made from the owner's key), `refused` (wrong token, or already in
   /// the other room of this name), `admins only` (an admins-only room, `ro.only`, that its admin list doesn't let this
   /// one into) or `full`. The others in it are told `{room, came}`.
-  void _join(_End e, Object? name, Object? token, [Map? ro, Object? after]) {
+  void _join(_End e, Object? name, Object? token, [Map? ro, Object? after, Object? circle]) {
     if (!_hex(name, 32) || !_hex(token, 64)) {
       _tell(e.ws, {'room': name, 'ok': false, 'err': 'bad room'});
       return;
@@ -2090,6 +2118,7 @@ class Hub {
     if (!devices.any((d) => identical(d, e))) devices.add(e);
     e.rooms.add(at);
     if (ro != null) _takeGrants(room, ro);
+    circles?.joined(e.id, at, claim: circle, inRooms: e.rooms);
     // The hub's time as it joins (`at`): the device asks from it next time (`after`), so it is handed only what came
     // while it was away.
     final now = _now();
