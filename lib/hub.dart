@@ -74,6 +74,138 @@ class Hub {
         _pass = pass == null || pass.isEmpty ? null : pass,
         _passSaltGiven = passSalt {
     federation?.bind(deliver: deliver, isHere: _isHere, knows: _knows, ownNumber: _nonces.contains, handles: handles);
+    final fed = federation;
+    if (fed != null) {
+      fed
+        ..onGuest = _guestSaid
+        ..onGuestGone = _guestGone
+        ..onGuestsGone = _guestsGone
+        ..onRoomBack = _roomBack
+        ..onRoomHome = _roomHomeMoved;
+    }
+  }
+
+  // --- rooms kept on one relay (federation.dart, FedConfig.roomHome) --------------------------------------------------
+  //
+  // Matt, 2026-12-06: someone on another of Uplink's relays saw every member of a circle offline, and what was said in
+  // it didn't reach them: a room is on one relay, and each relay held its own. A relay with a rooms' relay passes what
+  // its people say of rooms there over the link it keeps with it, and hands them what comes back; the rooms' relay holds
+  // each such connection as one of its own ([_GuestSocket]), for the relays it keeps linked and no other.
+
+  /// This relay's connections whose rooms are on the rooms' relay, by the number they go there under.
+  final Map<int, _End> _awayEnds = {};
+  int _awayMade = 0;
+
+  /// On the rooms' relay: connections on other relays, by `link/number`.
+  final Map<String, _End> _guests = {};
+
+  /// The most connections one linked relay has held here at once.
+  static const guestsALink = 20000;
+
+  /// Whether [said] is about rooms: what goes to the rooms' relay.
+  static bool _aboutRooms(Map said) => said.containsKey('join') || said.containsKey('anchor') || said.containsKey('leave') || said.containsKey('look') || said.containsKey('unlook');
+
+  /// What [e] said about rooms ([data], words or a room packet), sent to the rooms' relay; false where there is none
+  /// linked now, and this relay keeps the room itself.
+  bool _roomsAway(_End e, Object data) {
+    e.roomsUsed = true;
+    final fed = federation;
+    if (fed == null || !fed.roomsAway) return false;
+    final u = e.awayAs ??= ++_awayMade;
+    _awayEnds[u] = e;
+    if (!fed.roomTo(u, e.id, e.device, data)) return false;
+    e.roomsAwayNow = true;
+    return true;
+  }
+
+  /// What the rooms' relay says to one of this relay's connections.
+  void _roomBack(int u, Object data) {
+    final e = _awayEnds[u];
+    if (e == null || !e.ws.isOpen) return;
+    try {
+      e.ws.add(data);
+    } catch (_) {}
+  }
+
+  /// The link to the rooms' relay came or went: every connection that has been in a room is closed, and its app, coming
+  /// back at once, is in them where they are now (here while the link is down, there once it is up). A room's members
+  /// are never split between the two.
+  void _roomHomeMoved() {
+    final away = federation?.roomsAway ?? false;
+    for (final e in _here.values.expand((d) => d).toList()) {
+      if (e.roomsUsed && e.roomsAwayNow != away) e.ws.close(1012, 'rooms moved');
+    }
+  }
+
+  /// On the rooms' relay: what a connection on the relay linked by link [link] said about rooms.
+  void _guestSaid(int link, int u, String id, String device, Object data) {
+    if (!_hex(id, 32)) return;
+    final key = '$link/$u';
+    var e = _guests[key];
+    if (e == null) {
+      if (_guests.keys.where((k) => k.startsWith('$link/')).length >= guestsALink) return;
+      final socket = _GuestSocket(federation!, link, u, () => _guestGone(link, u));
+      e = _guests[key] = _End(id, socket, (what) => _tell(socket, what), device: device, place: 'relay:$link');
+    }
+    if (e.id != id) return;
+    if (data is String) {
+      Map? said;
+      try {
+        said = jsonDecode(data) as Map;
+      } catch (_) {}
+      if (said != null && _aboutRooms(said)) _roomSaid(e, said);
+    } else if (data is List<int> && data.isNotEmpty && (data[0] == toRoom || data[0] == toRoomKept || data[0] == toRoomReaction)) {
+      _packet(e, data);
+    }
+  }
+
+  /// On the rooms' relay: that connection closed.
+  void _guestGone(int link, int u) {
+    final e = _guests.remove('$link/$u');
+    if (e != null) _outOfRooms(e);
+  }
+
+  /// On the rooms' relay: the link with that relay closed, and every connection on it is let go.
+  void _guestsGone(int link) {
+    for (final key in _guests.keys.where((k) => k.startsWith('$link/')).toList()) {
+      _outOfRooms(_guests.remove(key)!);
+    }
+  }
+
+  /// [e] out of every room it is in and every room it looks at.
+  void _outOfRooms(_End e) {
+    for (final room in e.rooms.toList()) {
+      _leave(e, room);
+    }
+    for (final room in e.looks.toList()) {
+      _unlook(e, room);
+    }
+  }
+
+  /// What [e] said about rooms, done here: join, a read-only room's newer admin list, leave, look, unlook.
+  void _roomSaid(_End e, Map said) {
+    if (said.containsKey('join')) {
+      _join(e, said['join'], said['token'], said['ro'] is Map ? said['ro'] as Map : null, said['after']);
+    } else if (said.containsKey('anchor')) {
+      // A read-only room's admin list, newer than the one it was joined with (an admin made or taken away).
+      final name = said['anchor'];
+      final room = name is String && e.rooms.contains('ro:$name') ? _rooms['ro:$name'] : null;
+      if (room != null) {
+        _takeGrants(room, said);
+        _onlyAdmins('ro:$name', room);
+      }
+    } else if (said.containsKey('leave')) {
+      final room = said['leave'];
+      if (room is String) {
+        final key = _keyIn(e, room);
+        if (e.rooms.contains(key)) _leave(e, key);
+      }
+    } else if (said.containsKey('look')) {
+      _look(e, said['look'], said['token']);
+    } else if (said.containsKey('unlook')) {
+      final room = said['unlook'];
+      if (room is String) _unlook(e, room);
+    }
   }
 
   // --- a pass phrase (a relay hosted from the app: the app's lib/relay_host) ------------------------------------------
@@ -1061,12 +1193,9 @@ class Hub {
       final e = end;
       if (e == null) return;
       end = null;
-      for (final room in e.rooms.toList()) {
-        _leave(e, room);
-      }
-      for (final room in e.looks.toList()) {
-        _unlook(e, room);
-      }
+      _outOfRooms(e);
+      final away = e.awayAs;
+      if (away != null && _awayEnds.remove(away) != null) federation?.roomEnded(away);
       for (final id in e.watches.toList()) {
         final set = _watching[id];
         set?.remove(e);
@@ -1337,27 +1466,9 @@ class Hub {
         for (final w in [...?_watching[e.id]]) {
           _tell(w.ws, {'away': e.id, 'is': away, 'at': at});
         }
-      } else if (said.containsKey('join')) {
-        _join(e, said['join'], said['token'], said['ro'] is Map ? said['ro'] as Map : null, said['after']);
-      } else if (said.containsKey('anchor')) {
-        // A read-only room's admin list, newer than the one it was joined with (an admin made or taken away).
-        final name = said['anchor'];
-        final room = name is String && e.rooms.contains('ro:$name') ? _rooms['ro:$name'] : null;
-        if (room != null) {
-          _takeGrants(room, said);
-          _onlyAdmins('ro:$name', room);
-        }
-      } else if (said.containsKey('leave')) {
-        final room = said['leave'];
-        if (room is String) {
-          final key = _keyIn(e, room);
-          if (e.rooms.contains(key)) _leave(e, key);
-        }
-      } else if (said.containsKey('look')) {
-        _look(e, said['look'], said['token']);
-      } else if (said.containsKey('unlook')) {
-        final room = said['unlook'];
-        if (room is String) _unlook(e, room);
+      } else if (_aboutRooms(said)) {
+        // On the rooms' relay where this relay has one linked, else here.
+        if (!_roomsAway(e, data as String)) _roomSaid(e, said);
       }
     }, onDone: leave, onError: (_) => leave(), cancelOnError: true);
   }
@@ -1416,6 +1527,9 @@ class Hub {
       return;
     }
     _noteUnlisted(from);
+    // A room's packet goes to the rooms' relay where this relay has one linked (a connection held for another relay is
+    // never one of this relay's own: what it says is done here).
+    if ((data[0] == toRoom || data[0] == toRoomKept || data[0] == toRoomReaction) && from.ws is! _GuestSocket && _roomsAway(from, data)) return;
     if ((data[0] == toPeer || data[0] == toPeerQuiet) && data.length > 21) {
       // [1 or 8][a number the sender made, 4 bytes][to, 16 bytes][the packet]
       final quiet = data[0] == toPeerQuiet;
@@ -1867,6 +1981,40 @@ class _End {
   final Set<String> rooms = {};
   final Set<String> watches = {};
   final Set<String> looks = {};
+
+  /// Rooms kept on one relay (Hub._roomsAway): whether it has said anything about rooms, the number its rooms go to the
+  /// rooms' relay under, and whether they went there (else they are here).
+  bool roomsUsed = false;
+  int? awayAs;
+  bool roomsAwayNow = false;
+}
+
+/// A connection on another relay, held by the rooms' relay as one of its own (Hub._guestSaid): what is said to it goes
+/// back over the link it came by.
+class _GuestSocket implements HubSocket {
+  _GuestSocket(this._fed, this._link, this._u, this._gone);
+  final Federation _fed;
+  final int _link, _u;
+  final void Function() _gone;
+  bool _closed = false;
+
+  @override
+  Stream<Object?> get incoming => const Stream.empty();
+
+  @override
+  void add(Object data) {
+    if (!_closed) _fed.roomBackTo(_link, _u, data);
+  }
+
+  @override
+  bool get isOpen => !_closed && _fed.guestLinkOpen(_link);
+
+  @override
+  Future<void> close([int? code, String? reason]) async {
+    if (_closed) return;
+    _closed = true;
+    _gone();
+  }
 }
 
 /// A device sending under a name whose account doesn't list it ([Hub.unlistedDevices], A3 stage 1): the name, the

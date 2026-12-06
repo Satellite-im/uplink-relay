@@ -29,7 +29,7 @@ enum FedMode {
 /// What federation reads from the server's environment (bin/relay.dart); every one has a default, and the default is
 /// off.
 class FedConfig {
-  const FedConfig({this.mode = FedMode.off, this.allow = const {}, this.block = const {}, this.publicHub = '', this.via = '', this.packetsAMinute = 1200, this.bytesADay = 512 << 20, this.lookupsAnHour = 600, this.ports = const {}, this.plain = false, this.standingOpen = false, this.standing = const {}, this.keep = const [], this.dirVia = '', this.dirFor = const [], this.problems = const []});
+  const FedConfig({this.mode = FedMode.off, this.allow = const {}, this.block = const {}, this.publicHub = '', this.via = '', this.packetsAMinute = 1200, this.bytesADay = 512 << 20, this.lookupsAnHour = 600, this.ports = const {}, this.plain = false, this.standingOpen = false, this.standing = const {}, this.keep = const [], this.dirVia = '', this.dirFor = const [], this.roomHome = '', this.problems = const []});
 
   /// Reads `GHOST_FED`, the other `GHOST_FED_*` settings and `GHOST_PUBLIC_HUB` from [env]. Nothing typed wrong stops
   /// the relay: it is read as its default or passed over, and said in [problems].
@@ -136,6 +136,19 @@ class FedConfig {
         problems.add('GHOST_DIR_VIA: "$via" is not a hub\'s address or a host, and is passed over');
       }
     }
+    // Where this relay's people's rooms are (see [roomHome]): one of the relays kept linked, or none.
+    var roomHome = '';
+    final home = said('GHOST_ROOM_HOME');
+    if (home.isNotEmpty) {
+      final url = canonicalHub(home.contains('://') ? home : 'wss://$home/hub');
+      if (url == null || !url.endsWith('/hub')) {
+        problems.add('GHOST_ROOM_HOME: "$home" is not a hub\'s address or a host, and is passed over');
+      } else if (!keep.contains(url)) {
+        problems.add('GHOST_ROOM_HOME: $url is not one of the relays in GHOST_FED_KEEP, and is passed over');
+      } else {
+        roomHome = url;
+      }
+    }
     return FedConfig(
       mode: mode,
       allow: names('GHOST_FED_ALLOW'),
@@ -153,6 +166,7 @@ class FedConfig {
       keep: keep,
       dirVia: dirVia,
       dirFor: dirFor,
+      roomHome: roomHome,
       problems: problems,
     );
   }
@@ -209,6 +223,12 @@ class FedConfig {
   /// pass them on. Both empty: this relay keeps its own usernames, as every relay did before.
   final String dirVia;
   final List<String> dirFor;
+
+  /// The relay whose hub holds this relay's people's rooms (`GHOST_ROOM_HOME`, a host or hub address; '' for none): a
+  /// circle, a space and a voice room are rooms on one relay, so Uplink's relays keep them all on one (Matt, 2026-12-06:
+  /// circles showed everyone offline to someone on another of Uplink's relays). Only a relay this one keeps linked
+  /// ([keep]) can be it, and that relay serves them only for the relays it keeps linked itself.
+  final String roomHome;
 
   /// What in the environment could not be read, in words, for the keeper to see as the relay starts.
   final List<String> problems;
@@ -406,6 +426,14 @@ class Federation {
   /// A packet one relay passes to another for someone there, and one for someone on a relay linked to it.
   static const toRelay = 5;
   static const toRelayVia = 6;
+
+  /// A room's traffic kept on one relay ([FedConfig.roomHome]). From the relay someone is on to the rooms' relay:
+  /// `[40][their connection's number here, 4][their name, 16][a byte of their device's length, then it][0 for words, 1
+  /// for bytes][what their app said]`; that connection closed: `[42][its number, 4]`. Back, for that connection:
+  /// `[41][its number, 4][0 or 1][what to say to it]`.
+  static const roomOut = 40;
+  static const roomBack = 41;
+  static const roomGone = 42;
 
   /// [text] as it is signed: a byte of its length, then its bytes (255 at most).
   static List<int> _sized(String text) {
@@ -1639,6 +1667,7 @@ class Federation {
 
   /// A link is made: whatever waits for its relay goes.
   void _linked(_Link link) {
+    if (config.roomHome.isNotEmpty && link.url == config.roomHome) onRoomHome();
     for (final peer in _peers.values.toList()) {
       if (identical(_linkFor(peer), link)) _pump(peer);
     }
@@ -1648,6 +1677,8 @@ class Federation {
   void _lost(_Link link) {
     if (!_links.remove(link)) return;
     _say('link with ${link.id.substring(0, 6)} closed');
+    onGuestsGone(link.n);
+    if (config.roomHome.isNotEmpty && link.url == config.roomHome) onRoomHome();
     // What was on it unanswered waits again, and goes by the next link.
     for (final out in link.flying.values) {
       out.flying = null;
@@ -1789,6 +1820,111 @@ class Federation {
     _linked(link);
   }
 
+  // --- rooms kept on one relay ([FedConfig.roomHome]) ----------------------------------------------------------------
+
+  /// Told by the hub: on the rooms' relay, what a connection on another relay said about rooms (by that relay's link's
+  /// number and the connection's there) and that it closed, and that a link with such a relay closed; on the relay
+  /// someone is on, what the rooms' relay says back to one of its connections, and that the link to it came or went.
+  void Function(int link, int u, String id, String device, Object data) onGuest = (_, _, _, _, _) {};
+  void Function(int link, int u) onGuestGone = (_, _) {};
+  void Function(int link) onGuestsGone = (_) {};
+  void Function(int u, Object data) onRoomBack = (_, _) {};
+  void Function() onRoomHome = () {};
+
+  /// The open link to the rooms' relay, the newest; null where there is none, or none is up.
+  _Link? get _homeLink {
+    if (config.roomHome.isEmpty) return null;
+    for (final l in _links.reversed) {
+      if (l.url == config.roomHome && l.socket.isOpen) return l;
+    }
+    return null;
+  }
+
+  /// Whether this relay's people's rooms are on another relay that is linked now: what they say of rooms goes there.
+  bool get roomsAway => _homeLink != null;
+
+  /// Whether the link numbered [n] is up, for a connection on it ([onGuest]).
+  bool guestLinkOpen(int n) => _links.any((l) => l.n == n && l.socket.isOpen);
+
+  static List<int> _said(Object data) => data is String ? [0, ...utf8.encode(data)] : [1, ...(data as List<int>)];
+  static Object? _unsaid(List<int> bytes) {
+    if (bytes.isEmpty) return null;
+    if (bytes[0] == 1) return Uint8List.fromList(bytes.sublist(1));
+    try {
+      return bytes[0] == 0 ? utf8.decode(bytes.sublist(1)) : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static List<int> _u(int u) => [(u >> 24) & 255, (u >> 16) & 255, (u >> 8) & 255, u & 255];
+  static int _uOf(List<int> b) => (b[1] << 24) | (b[2] << 16) | (b[3] << 8) | b[4];
+
+  /// What the connection numbered [u] here ([id], its [device]) said about rooms, sent to the rooms' relay. False where
+  /// it isn't linked: the hub then keeps the room itself.
+  bool roomTo(int u, String id, String device, Object data) {
+    final link = _homeLink;
+    if (link == null) return false;
+    final dev = utf8.encode(device);
+    if (dev.length > 255) return false;
+    try {
+      link.socket.add(Uint8List.fromList([roomOut, ..._u(u), ..._unhex(id), dev.length, ...dev, ..._said(data)]));
+      link.used = _now();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// The connection numbered [u] here closed: the rooms' relay lets it go.
+  void roomEnded(int u) {
+    final link = _homeLink;
+    if (link == null) return;
+    try {
+      link.socket.add(Uint8List.fromList([roomGone, ..._u(u)]));
+    } catch (_) {}
+  }
+
+  /// Says [data] to the connection numbered [u] on the relay linked by link [n].
+  void roomBackTo(int n, int u, Object data) {
+    for (final l in _links) {
+      if (l.n != n || !l.socket.isOpen) continue;
+      try {
+        l.socket.add(Uint8List.fromList([roomBack, ..._u(u), ..._said(data)]));
+        l.used = _now();
+      } catch (_) {}
+      return;
+    }
+  }
+
+  /// A room frame on [link]: from a relay this one keeps linked (its people's rooms are here), or back from the rooms'
+  /// relay. From anyone else it is passed over: a relay that proves only its key could say anyone is anyone.
+  void _roomFrame(_Link link, List<int> data) {
+    if (data.length < 5) return;
+    final u = _uOf(data);
+    if (data[0] == roomBack) {
+      if (config.roomHome.isEmpty || link.url != config.roomHome) return;
+      final said = _unsaid(data.sublist(5));
+      if (said != null) onRoomBack(u, said);
+      return;
+    }
+    if (!_kept(link)) return;
+    link.used = _now();
+    if (data[0] == roomGone) return onGuestGone(link.n, u);
+    if (data.length < 22) return;
+    final id = hexOf(data.sublist(5, 21));
+    final len = data[21];
+    if (data.length < 22 + len) return;
+    String device;
+    try {
+      device = utf8.decode(data.sublist(22, 22 + len));
+    } catch (_) {
+      return;
+    }
+    final said = _unsaid(data.sublist(22 + len));
+    if (said != null) onGuest(link.n, u, id, device, said);
+  }
+
   // --- what a linked relay says ---------------------------------------------------------------------------------------
 
   /// Whether [link]'s relay speaks for [from]: their home record names it. A relay's own address ([_Link.url], which
@@ -1821,6 +1957,7 @@ class Federation {
       // Before the packet: the kind (1 byte), its number (4), who it is for and from (16 each), 37 in all; a `[6]`
       // has the name of the relay linked to this one (16) after them.
       if (data[0] == toRelay) return _took(link, data, 37, null);
+      if (data[0] == roomOut || data[0] == roomGone || data[0] == roomBack) return _roomFrame(link, data);
       if (data[0] == toRelayVia && data.length > 53) return _took(link, data, 53, hexOf(data.sublist(37, 53)));
       return;
     }
@@ -2235,8 +2372,12 @@ class _Target {
 
 /// A link with another relay, proven: whichever of the two dialled.
 class _Link {
-  _Link(this.socket, this.id, this.key, this.url, this.used, {required this.outbound, this.standing = false, this.isVia = false});
+  _Link(this.socket, this.id, this.key, this.url, this.used, {required this.outbound, this.standing = false, this.isVia = false}) : n = ++_made;
   final HubSocket socket;
+
+  /// Its number among the links this program made: what the hub knows it by for the rooms it holds for another relay.
+  final int n;
+  static int _made = 0;
 
   /// The other relay's name and key, as it proved them.
   final String id;
