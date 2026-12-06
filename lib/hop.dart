@@ -24,13 +24,14 @@ import 'dart:io';
 
 import 'hub.dart';
 import 'peek.dart';
+import 'traffic.dart';
 import 'ws_door.dart';
 
 /// Looks a host up: the addresses it names (a test gives its own).
 typedef HopLookup = Future<List<InternetAddress>> Function(String host);
 
 class Hop {
-  Hop({Set<String>? to, HopLookup? lookup, this.port = 443, this.allowPrivate = false, DateTime Function()? now, this.idle = const Duration(minutes: 5)})
+  Hop({Set<String>? to, HopLookup? lookup, this.port = 443, this.allowPrivate = false, DateTime Function()? now, this.idle = const Duration(minutes: 5), this.traffic})
       : to = to ?? const {'satellite.im', 'gogho.st'},
         _lookup = lookup ?? InternetAddress.lookup,
         _now = now ?? DateTime.now;
@@ -46,6 +47,11 @@ class Hop {
 
   /// How long a hop that carries nothing either way stays open.
   final Duration idle;
+
+  /// A circle relay's caps and counts (traffic.dart): each byte a hop carries comes in and goes out, so it waits its turn
+  /// under both caps and counts both ways; hops are counted, never who or where to, and none is opened at the month's
+  /// cap. None on the official relays.
+  final Traffic? traffic;
 
   final HopLookup _lookup;
   final DateTime Function() _now;
@@ -93,6 +99,7 @@ class Hop {
     final place = Hub.clientOf(request.connectionInfo?.remoteAddress, request.headers.value('x-forwarded-for'));
     if ((_open[place] ?? 0) >= mostEach || !_mayOpen(place)) return refuse(HttpStatus.tooManyRequests);
     if (_running >= mostAtOnce) return refuse(HttpStatus.serviceUnavailable);
+    if (traffic?.capped ?? false) return refuse(HttpStatus.serviceUnavailable);
     final address = await _publicAddressOf(host);
     if (address == null) return refuse(HttpStatus.badGateway);
     final Socket out;
@@ -108,10 +115,12 @@ class Hop {
     }
     _open[place] = (_open[place] ?? 0) + 1;
     _running++;
+    traffic?.hopOpened();
     try {
       await _carry(ws, out);
     } finally {
       _running--;
+      traffic?.hopClosed();
       final left = (_open[place] ?? 1) - 1;
       if (left <= 0) {
         _open.remove(place);
@@ -157,8 +166,17 @@ class Hop {
       onError: (_) => finish(),
       cancelOnError: true,
     );
-    unawaited(out.addStream(fromApp.stream).catchError((_) {}).whenComplete(finish));
-    final toAppDone = ws.addStream(toApp.stream).catchError((_) {}).whenComplete(() async {
+    final t = traffic;
+    Stream<List<int>> paced(Stream<List<int>> s) => t == null
+        ? s
+        : s.asyncMap((b) async {
+            await t.into(b.length);
+            await t.out(b.length);
+            t.kind(TrafficKind.hops, b.length * 2);
+            return b;
+          });
+    unawaited(out.addStream(paced(fromApp.stream)).catchError((_) {}).whenComplete(finish));
+    final toAppDone = ws.addStream(paced(toApp.stream)).catchError((_) {}).whenComplete(() async {
       finish();
       await ws.close().catchError((_) {});
     });
