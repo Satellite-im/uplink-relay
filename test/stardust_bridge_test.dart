@@ -406,6 +406,58 @@ void main() {
       expect(RpcChain.isUsedSelector, '0x${hexOf(keccak256(utf8.encode('isUsed(bytes32)')).sublist(0, 4))}');
     });
   });
+
+  group('StardustConfig', () {
+    test('off without the block the contracts were deployed in; 100 blocks a query by default, as Monad allows', () async {
+      final dir = Directory.systemTemp.createTempSync('stardust_config');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final keyFile = File('${dir.path}/signer.key')..writeAsStringSync('0x${'11' * 32}\n');
+      final env = {
+        'GHOST_STARDUST_TOKEN': token,
+        'GHOST_STARDUST_BRIDGE': bridgeAt,
+        'GHOST_STARDUST_RPC': 'https://testnet-rpc.monad.xyz',
+        'GHOST_STARDUST_SIGNER_KEY_FILE': keyFile.path,
+      };
+      expect(StardustConfig.from(env), isNull, reason: 'read from block 0, Monad takes days to reach the present');
+      expect(StardustConfig.from({...env, 'GHOST_STARDUST_FROM_BLOCK': '0'}), isNull);
+      final config = StardustConfig.from({...env, 'GHOST_STARDUST_FROM_BLOCK': '86456836'})!;
+      expect(config.fromBlock, 86456836);
+      expect(config.window, 100);
+      expect(StardustConfig.from({...env, 'GHOST_STARDUST_FROM_BLOCK': '5', 'GHOST_STARDUST_WINDOW': '2000'})!.window, 2000);
+
+      // Reading 450 blocks behind: five queries, none of more than 100 blocks, from the deploy block on.
+      final spans = <(int, int)>[];
+      final chain = _CountingChain(spans)..headNow = 86456836 + 450 + config.deep;
+      final bridge = StardustBridge(
+        config: config,
+        chain: chain,
+        soulsOf: (_) => 0,
+        freeOf: (_) => 0,
+        takeFree: (_, _, _, _) => false,
+        creditFree: (_, n, _, _) => n,
+        phoneKeyOf: (_) => null,
+        whoOf: (_) => null,
+        sinceOf: (_) => null,
+      );
+      await bridge.tick();
+      expect(spans.first.$1, 86456836);
+      expect(spans.every((s) => s.$2 - s.$1 + 1 <= 100), isTrue, reason: '$spans');
+      expect(spans.last.$2, 86456836 + 450);
+      expect(spans, hasLength(5));
+    });
+  });
+}
+
+/// A chain that notes each block span asked for.
+class _CountingChain extends FakeChain {
+  _CountingChain(this.spans);
+  final List<(int, int)> spans;
+
+  @override
+  Future<List<ChainLog>?> logs(int from, int to, List<String> addresses, List<String> topics) {
+    spans.add((from, to));
+    return super.logs(from, to, addresses, topics);
+  }
 }
 
 /// The shared voucher's hashes: chain 10143, bridge 0x5FbDB2315678afecb367f032d93F642f64180aa3,

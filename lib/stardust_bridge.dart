@@ -620,7 +620,7 @@ class StardustConfig {
     this.voucherLife = const Duration(hours: 24),
     this.deep = 3,
     this.fromBlock = 0,
-    this.window = 500,
+    this.window = 100,
     this.blocked = const {},
   }) : token = token.toLowerCase(),
        bridge = bridge.toLowerCase();
@@ -644,7 +644,9 @@ class StardustConfig {
   /// how long a voucher may be claimed.
   final Duration minAge, walletWait, moveFreeze, voucherLife;
 
-  /// How many blocks must stand on one before it is read, where reading starts, and how many blocks one asking reads.
+  /// How many blocks must stand on one before it is read, where reading starts (the block the contracts were deployed
+  /// in), and how many blocks one asking reads. Monad's RPCs refuse a log query of more than 100 blocks ("block range
+  /// too large") and make two or three a second, so a relay reads about one window every 30 seconds.
   final int deep, fromBlock, window;
 
   /// Addresses never withdrawn to (a sanctions list), lower case.
@@ -652,13 +654,15 @@ class StardustConfig {
 
   late final String signer = Secp256k1.addressOfScalar(signerKey);
 
-  /// From the environment where `GHOST_STARDUST_BRIDGE`, `GHOST_STARDUST_TOKEN`, `GHOST_STARDUST_RPC` (comma-separated)
-  /// and `GHOST_STARDUST_SIGNER_KEY_FILE` are all set and good; null otherwise, and nothing goes to or from the chain.
+  /// From the environment where `GHOST_STARDUST_BRIDGE`, `GHOST_STARDUST_TOKEN`, `GHOST_STARDUST_RPC` (comma-separated),
+  /// `GHOST_STARDUST_SIGNER_KEY_FILE` and `GHOST_STARDUST_FROM_BLOCK` are all set and good; null otherwise, and nothing
+  /// goes to or from the chain. The block is needed: read from block 0, a chain of Monad's length takes days to reach.
   static StardustConfig? from(Map<String, String> env) {
     final token = (env['GHOST_STARDUST_TOKEN'] ?? '').trim(), bridge = (env['GHOST_STARDUST_BRIDGE'] ?? '').trim();
     final rpc = (env['GHOST_STARDUST_RPC'] ?? '').split(',').map((s) => s.trim()).where((s) => s.startsWith('https://') || s.startsWith('http://127.0.0.1')).toList();
     final keyFile = (env['GHOST_STARDUST_SIGNER_KEY_FILE'] ?? '').trim();
-    if (!Eip712.isAddress(token) || !Eip712.isAddress(bridge) || rpc.isEmpty || keyFile.isEmpty) return null;
+    final fromBlock = int.tryParse((env['GHOST_STARDUST_FROM_BLOCK'] ?? '').trim()) ?? 0;
+    if (!Eip712.isAddress(token) || !Eip712.isAddress(bridge) || rpc.isEmpty || keyFile.isEmpty || fromBlock <= 0) return null;
     List<int> key;
     try {
       key = Eip712.unhex(File(keyFile).readAsStringSync().trim());
@@ -690,7 +694,8 @@ class StardustConfig {
       moveFreeze: Duration(hours: number('GHOST_STARDUST_MOVE_FREEZE_HOURS', 72)),
       voucherLife: Duration(hours: number('GHOST_STARDUST_VOUCHER_HOURS', 24)),
       deep: number('GHOST_STARDUST_DEEP', 3),
-      fromBlock: number('GHOST_STARDUST_FROM_BLOCK', 0),
+      fromBlock: fromBlock,
+      window: number('GHOST_STARDUST_WINDOW', 100).clamp(1, 10000),
       blocked: blocked,
     );
   }

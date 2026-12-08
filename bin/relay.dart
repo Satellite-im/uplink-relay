@@ -249,8 +249,8 @@ Future<void> _main(List<String> args) async {
     Timer.periodic(const Duration(hours: 1), (_) => inviteRewards.tick());
   }
   // Stardust to the chain and back (stardust_bridge.dart), with the buckets on, where GHOST_STARDUST_TOKEN,
-  // GHOST_STARDUST_BRIDGE, GHOST_STARDUST_RPC and GHOST_STARDUST_SIGNER_KEY_FILE are all set (and the limits:
-  // StardustConfig.from). A voucher claimed that this relay never signed is said on stderr: pause the bridge.
+  // GHOST_STARDUST_BRIDGE, GHOST_STARDUST_RPC, GHOST_STARDUST_SIGNER_KEY_FILE and GHOST_STARDUST_FROM_BLOCK are all set
+  // (and the limits: StardustConfig.from). A voucher claimed that this relay never signed is said on stderr: pause the bridge.
   final stardustConfig = buckets == null ? null : StardustConfig.from(env);
   final stardust = stardustConfig == null
       ? null
