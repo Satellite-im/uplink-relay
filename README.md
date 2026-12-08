@@ -559,6 +559,12 @@ was thought of. On this side, each part off unless its setting is on (`deploy/re
   contract mints against, deposits by a one-time code the token burns with, each read only once final and the same at
   every RPC asked, and an alarm for any claim this relay never signed.
 
+On Monad's testnet (chain 10143) since 8 December 2026: `GHOST_STARDUST_TOKEN=0xe91003a0DB71E25B705B2f97fDD03739B4C30ee6`,
+`GHOST_STARDUST_BRIDGE=0x76210Ae6b7b7527da46ec1211ef656bB95590203`, `GHOST_STARDUST_FROM_BLOCK=86458635`. Its RPCs take
+log queries of 100 blocks at most, which is the bridge's window. `tool/stardust_check.dart` runs this relay's own bridge
+code against deployed contracts (a claim, the same voucher refused, a deposit credited once, a cancel, a lapse, the
+alarm) and needs Foundry's `cast` for the transactions; it held on the testnet the day they were deployed.
+
 ## On our server
 
 **Deploy the relay before any app that deletes an account from a removed device** (the `web` branch's change; the
