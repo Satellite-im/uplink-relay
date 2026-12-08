@@ -92,7 +92,13 @@ void main() {
     final given = <(String, int, String, String)>[];
     final files = <String>{};
 
-    Future<(Rewards, Relay, int)> open({int? pool, bool signedOnly = false, Set<String> unpaid = const {}}) async {
+    Future<(Rewards, Relay, int)> open({
+      int? pool,
+      bool signedOnly = false,
+      Set<String> unpaid = const {},
+      String? Function(String id)? personOf,
+      bool nets = true,
+    }) async {
       final rewards = Rewards(
         dataDir: dir,
         give: (to, n, why) => throw StateError('earn is set'),
@@ -104,11 +110,12 @@ void main() {
         pool: pool,
         signedOnly: signedOnly,
         unpaid: unpaid,
+        personOf: personOf,
         fetch: (url) async {
           final f = byHost[url.host];
           return f?.card(url.queryParameters['c'], signs: !files.contains(url.host));
         },
-        netOf: (host) async => byHost[host.split(':').first]?.net,
+        netOf: (host) async => nets ? byHost[host.split(':').first]?.net : null,
         now: () => now,
       );
       final relay = Relay(rewards: rewards);
@@ -140,13 +147,15 @@ void main() {
       byHost = {for (var i = 0; i < fars.length; i++) 'r$i.example.org': fars[i]};
     });
 
-    /// Every claimed relay looked at all day, carrying [mb] MB each, and the day closed.
+    /// Every claimed relay looked at all day, carrying [mb] MB each for ten people of its own, and the day closed.
     Future<void> day(Rewards rewards, {int mb = 0}) async {
       for (var i = 0; i < 6; i++) {
         await rewards.tick();
       }
       for (final f in fars) {
-        rewards.carried(f.name, mb << 20);
+        for (var p = 0; p < 10; p++) {
+          rewards.carried(f.name, (mb << 20) ~/ 10, '${f.name}-$p');
+        }
       }
       now = DateTime.utc(now.year, now.month, now.day + 1, 1);
       await rewards.tick();
@@ -196,6 +205,64 @@ void main() {
         await claim(port, sam, 'r1.example.org');
         files.add('r1.example.org');
         await day(rewards);
+        expect(given.map((g) => g.$1), [maya.id]);
+      } finally {
+        await relay.stop();
+      }
+    });
+
+    test('relays whose network can\'t be found count as one network', () async {
+      final (rewards, relay, port) = await open(pool: 1000000, nets: false);
+      try {
+        await claim(port, maya, 'r0.example.org');
+        await claim(port, kim, 'r4.example.org');
+        await day(rewards, mb: 1000);
+        expect(given, hasLength(1));
+      } finally {
+        await relay.stop();
+      }
+    });
+
+    test('a keeper is a person: one who isn\'t can\'t claim, and one person\'s keys share the halves', () async {
+      // sam and kim are one person; maya is not established. Those carried for ('<relay>-<n>') are each a person.
+      final people = {sam.id: 'phone|s', kim.id: 'phone|s', ours.id: 'phone|o'};
+      final (rewards, relay, port) = await open(pool: 1000000, personOf: (id) => people[id] ?? (id.contains('-') ? id : null));
+      try {
+        expect(await claim(port, maya, 'r0.example.org'), HttpStatus.forbidden);
+        for (final h in ['r1.example.org', 'r2.example.org', 'r3.example.org', 'r4.example.org']) {
+          expect(await claim(port, byHost[h]!.keeper, h), HttpStatus.created);
+        }
+        expect(await claim(port, kim, 'r5.example.org'), HttpStatus.created);
+        expect(await claim(port, ours, 'r6.example.org'), HttpStatus.created);
+        // Sam's and kim's five relays are one person's: the most a person claims.
+        people[fars[0].keeper.id] = 'phone|s';
+        expect(await claim(port, maya, 'r0.example.org'), HttpStatus.tooManyRequests);
+        await day(rewards, mb: 1000);
+        final paid = [
+          for (final g in given)
+            if (g.$1 != ours.id) g.$2,
+        ]..sort();
+        // Four networks among sam's and kim's (r4 and r5 share one): 120, 60, 30, 15.
+        expect(paid, [15, 30, 60, 120]);
+      } finally {
+        await relay.stop();
+      }
+    });
+
+    test('a person carried for counts for one relay a day', () async {
+      final (rewards, relay, port) = await open(pool: 1000000);
+      try {
+        await claim(port, maya, 'r0.example.org');
+        await claim(port, sam, 'r1.example.org');
+        for (var i = 0; i < 6; i++) {
+          await rewards.tick();
+        }
+        for (final p in ['a', 'b', 'c']) {
+          rewards.carried(fars[0].name, 1 << 20, p);
+          rewards.carried(fars[1].name, 1 << 20, p);
+        }
+        now = DateTime.utc(now.year, now.month, now.day + 1, 1);
+        await rewards.tick();
         expect(given.map((g) => g.$1), [maya.id]);
       } finally {
         await relay.stop();

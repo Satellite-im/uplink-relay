@@ -45,6 +45,18 @@ import 'sha256.dart';
 ///   project's own) never.
 /// - **Held** ([earn], set where the Stardust buckets are on): a day's pay is held 30 days under `relay:<name>:<day>`,
 ///   so a relay found faking is taken back (handles.dart's clawback).
+///
+/// **And harder still** (the 2026-12-08 audit: a script signing for a thousand keys took most of the pool, one fresh key
+/// for each relay dodged the keeper's halves, and an unknown network was no network):
+///
+/// - **A keeper is a person** ([personOf]: a username held a month and a number verified a month ago). Only such a
+///   keeper may claim, a relay whose keeper is no longer one earns nothing, and a person's relays are counted together:
+///   [mostPerKeeper] in all and [keeperShare] across them, whatever keys they claim with.
+/// - **Carried for people, not bytes.** A relay's day pays only where it carried packets for at least [minPeople]
+///   established people on its side of the link, each person counted for one relay a day, and only [perPersonMost] of
+///   each one's bytes. A keeper's own bots, writing to each other, make nothing unless each is a person a month old.
+/// - **The network is where the answer came from**: the address the look at `/reward` connected to, not a name the
+///   keeper's own DNS gives. A relay whose network can't be found counts on one network with every other such relay.
 class Rewards {
   Rewards({
     required this.dataDir,
@@ -54,12 +66,13 @@ class Rewards {
     this.pool,
     this.signedOnly = false,
     this.unpaid = const {},
+    this.personOf,
     Future<Map<String, dynamic>?> Function(Uri url)? fetch,
     Future<String?> Function(String host)? netOf,
     DateTime Function()? now,
     Random? random,
-  }) : _fetch = fetch ?? _get,
-       _netOf = netOf ?? _defaultNetOf,
+  }) : _fetchWith = fetch,
+       _netOfWith = netOf,
        _now = now ?? DateTime.now,
        _random = random ?? Random.secure();
 
@@ -82,8 +95,18 @@ class Rewards {
 
   /// Relays never paid: the project's own.
   final Set<String> unpaid;
-  final Future<Map<String, dynamic>?> Function(Uri url) _fetch;
-  final Future<String?> Function(String host) _netOf;
+
+  /// Who [id] is where it is an established person (handles.dart's establishedPerson), else null. Unset (a test), each
+  /// id is a person of its own.
+  final String? Function(String id)? personOf;
+
+  final Future<Map<String, dynamic>?> Function(Uri url)? _fetchWith;
+  final Future<String?> Function(String host)? _netOfWith;
+  Future<Map<String, dynamic>?> _fetch(Uri url) => (_fetchWith ?? _get)(url);
+  Future<String?> _netOf(String host) => (_netOfWith ?? _peerNet)(host);
+
+  /// The address each host's last answer at `/reward` came from, by host.
+  final Map<String, InternetAddress> _peers = {};
   final DateTime Function() _now;
   final Random _random;
 
@@ -93,6 +116,13 @@ class Rewards {
   static const probeEvery = Duration(minutes: 10);
   static const upEnough = 0.9;
   static const daily = 20, perStep = 1, step = 10 << 20, mostADay = 200;
+
+  /// The fewest established people a relay must carry for in a day to be paid, and the most of one person's bytes
+  /// counted toward its pay (100 MB: 10 Stardust).
+  static const minPeople = 3, perPersonMost = 10 * step;
+
+  /// Each person carried for today, by a short hash: the day, and the relay they count for.
+  final Map<String, (String, String)> _servedBy = {};
 
   /// How many relays one keeper may claim, and claims tried a minute in all.
   static const mostPerKeeper = 5, claimsAMinute = 20;
@@ -111,6 +141,9 @@ class Rewards {
       for (final r in (j['relays'] as List? ?? const [])) {
         final c = _Claimed.fromJson(r as Map);
         _relays[c.relay] = c;
+        for (final p in c.people.keys) {
+          _servedBy[p] = (c.day, c.relay);
+        }
       }
     } catch (_) {}
     _timer = Timer.periodic(probeEvery, (_) => unawaited(tick()));
@@ -144,13 +177,26 @@ class Rewards {
     return n;
   }
 
-  /// Bytes passed to or taken from the relay named [relay] over a link (federation.dart): counted where it is claimed.
-  void carried(String relay, int bytes) {
+  /// Bytes passed to or taken from the relay named [relay] over a link (federation.dart), for [who] on that relay's
+  /// side of it: counted where it is claimed. All of it is shown; what pays is only what was carried for established
+  /// people ([personOf]), each counted for one relay a day and up to [perPersonMost].
+  void carried(String relay, int bytes, [String? who]) {
     final r = _relays[relay];
     if (r == null) return;
     _roll(r);
     r.bytes += bytes;
+    if (who == null) return;
+    final person = personOf == null ? who : personOf!(who);
+    if (person == null) return;
+    final key = hexOf(sha256(utf8.encode('ghost-reward-person v1|$person'))).substring(0, 16);
+    final had = _servedBy[key];
+    if (had != null && had.$1 == r.day && had.$2 != relay) return;
+    _servedBy[key] = (r.day, relay);
+    r.people[key] = min(perPersonMost, (r.people[key] ?? 0) + bytes);
   }
+
+  /// What [r] carried that pays: each person's bytes, up to [perPersonMost] each.
+  static int _counted(_Claimed r) => r.people.values.fold(0, (a, b) => a + b);
 
   /// [r]'s day moved on: the day it counted is paid, and a new one begins. With a [pool], every relay's day is closed
   /// together ([_closeAll]).
@@ -159,8 +205,8 @@ class Rewards {
     if (r.day == today) return;
     if (pool != null) return _closeAll(today);
     if (r.day.isNotEmpty) {
-      final n = due(probes: r.probes, up: r.up, bytes: r.bytes);
-      if (n > 0 && !unpaid.contains(r.relay)) {
+      final n = due(probes: r.probes, up: r.up, bytes: _counted(r), people: r.people.length);
+      if (n > 0 && !unpaid.contains(r.relay) && _keeperOf(r) != null) {
         _pay(r, n);
         r.paid += n;
         r.lastPaid = n;
@@ -172,9 +218,13 @@ class Rewards {
       ..day = today
       ..probes = 0
       ..up = 0
-      ..bytes = 0;
+      ..bytes = 0
+      ..people.clear();
     _save();
   }
+
+  /// Who [r]'s keeper is as a person, or null where they are not one (and [r] earns nothing).
+  String? _keeperOf(_Claimed r) => personOf == null ? r.to : personOf!(r.to);
 
   void _pay(_Claimed r, int n) {
     final why = 'Running the relay ${r.host} on ${r.day}';
@@ -214,29 +264,35 @@ class Rewards {
         ..probes = 0
         ..up = 0
         ..bytes = 0
-        ..net = null;
+        ..net = null
+        ..people.clear();
     }
     _save();
   }
 
-  /// Each of [relays]' weight for one day: what it earned ([due]), none for the [unpaid], only the best of those on one
-  /// network, and a keeper's relays in full, then by [keeperShare].
+  /// Each of [relays]' weight for one day: what it earned ([due]), none for the [unpaid] or a keeper who is not a
+  /// person, only the best of those on one network (all those on a network not found being on one), and a person's
+  /// relays in full, then by [keeperShare].
   Map<String, double> weights(List<_Claimed> relays) {
-    final base = {for (final r in relays) r.relay: unpaid.contains(r.relay) ? 0 : due(probes: r.probes, up: r.up, bytes: r.bytes)};
+    final keepers = {for (final r in relays) r.relay: _keeperOf(r)};
+    final base = {
+      for (final r in relays)
+        r.relay: unpaid.contains(r.relay) || keepers[r.relay] == null ? 0 : due(probes: r.probes, up: r.up, bytes: _counted(r), people: r.people.length),
+    };
     final best = <String, _Claimed>{};
     for (final r in relays) {
-      final net = r.net;
-      if (net == null || base[r.relay] == 0) continue;
+      final net = r.net ?? '?';
+      if (base[r.relay] == 0) continue;
       final had = best[net];
       if (had == null || base[r.relay]! > base[had.relay]!) best[net] = r;
     }
     for (final r in relays) {
-      if (r.net != null && best[r.net] != r) base[r.relay] = 0;
+      if (best[r.net ?? '?'] != r) base[r.relay] = 0;
     }
     final out = <String, double>{};
     final byKeeper = <String, List<_Claimed>>{};
     for (final r in relays) {
-      (byKeeper[r.to] ??= []).add(r);
+      (byKeeper[keepers[r.relay] ?? 'none:${r.relay}'] ??= []).add(r);
     }
     for (final mine in byKeeper.values) {
       mine.sort((a, b) => base[b.relay]!.compareTo(base[a.relay]!));
@@ -247,44 +303,52 @@ class Rewards {
     return out;
   }
 
-  /// The network [host] is on, as a prefix: an IPv4 /24 or an IPv6 /48; null where it can't be found.
-  static Future<String?> _defaultNetOf(String host) async {
-    try {
-      final name = host.contains(':') ? host.substring(0, host.lastIndexOf(':')) : host;
-      final found = await InternetAddress.lookup(name).timeout(const Duration(seconds: 5));
-      if (found.isEmpty) return null;
-      return netPrefix(found.first);
-    } catch (_) {
-      return null;
-    }
+  /// The network [host]'s last answer came from, as a prefix: an IPv4 /24 or an IPv6 /48; null where it is not known.
+  Future<String?> _peerNet(String host) async {
+    final name = host.contains(':') ? host.substring(0, host.lastIndexOf(':')) : host;
+    final a = _peers[name];
+    return a == null ? null : netPrefix(a);
   }
 
   /// [a]'s network: its first three bytes (IPv4) or six (IPv6), in hex.
   static String netPrefix(InternetAddress a) => '${a.type == InternetAddressType.IPv4 ? 4 : 6}:${hexOf(a.rawAddress.sublist(0, a.type == InternetAddressType.IPv4 ? 3 : 6))}';
 
-  /// What a day of [probes] looks, [up] of them answered, and [bytes] carried earns.
-  static int due({required int probes, required int up, required int bytes}) {
-    if (probes == 0 || up / probes < upEnough) return 0;
+  /// What a day of [probes] looks, [up] of them answered, and [bytes] carried for [people] established people earns.
+  static int due({required int probes, required int up, required int bytes, required int people}) {
+    if (probes == 0 || up / probes < upEnough || people < minPeople) return 0;
     return min(mostADay, daily + perStep * (bytes ~/ step));
   }
 
   /// Looks at every claimed relay once, and pays the days that ended.
   Future<void> tick() async {
+    final today = _day(_now());
+    _servedBy.removeWhere((_, s) => s.$1 != today);
     for (final r in _relays.values.toList()) {
       _roll(r);
       r.probes++;
       final said = await _ask(r.host);
-      if (said != null && said.relay == r.relay && (said.to == r.to || (r.was != null && said.to == r.was))) r.up++;
-      if (pool != null && r.net == null) r.net = await _netOf(r.host);
+      if (said != null && said.relay == r.relay && (said.to == r.to || (r.was != null && said.to == r.was))) {
+        r.up++;
+        // Where the answer came from: the last one the day is closed with.
+        r.net = await _netOf(r.host) ?? r.net;
+      }
     }
     _save();
   }
 
-  static Future<Map<String, dynamic>?> _get(Uri url) async {
+  Future<Map<String, dynamic>?> _get(Uri url) async {
     final http = HttpClient()..connectionTimeout = const Duration(seconds: 10);
     try {
       final req = await http.getUrl(url).timeout(const Duration(seconds: 10));
       final res = await req.close().timeout(const Duration(seconds: 10));
+      final peer = res.connectionInfo?.remoteAddress;
+      if (peer != null) {
+        _peers.remove(url.host);
+        _peers[url.host] = peer;
+        while (_peers.length > 4096) {
+          _peers.remove(_peers.keys.first);
+        }
+      }
       if (res.statusCode != 200) return null;
       final text = await res.transform(utf8.decoder).take(64).join().timeout(const Duration(seconds: 10));
       if (text.length > 4096) return null;
@@ -369,10 +433,10 @@ class Rewards {
     final relays = _relays.values.toList()..forEach(_roll);
     relays.sort((a, b) => b.bytes != a.bytes ? b.bytes.compareTo(a.bytes) : b.paid.compareTo(a.paid));
     return {
-      'rules': {'daily': daily, 'perStep': perStep, 'step': step, 'most': mostADay, 'up': upEnough, 'every': probeEvery.inMinutes, 'pool': ?pool, 'signed': signedOnly},
+      'rules': {'daily': daily, 'perStep': perStep, 'step': step, 'most': mostADay, 'up': upEnough, 'every': probeEvery.inMinutes, 'pool': ?pool, 'signed': signedOnly, 'people': minPeople, 'perPerson': perPersonMost},
       'relays': [
         for (final r in relays)
-          {'relay': r.relay, 'host': r.host, 'linked': here(r.relay), 'probes': r.probes, 'up': r.up, 'bytes': r.bytes, 'paid': r.paid, 'last': r.lastPaid, 'since': r.since},
+          {'relay': r.relay, 'host': r.host, 'linked': here(r.relay), 'probes': r.probes, 'up': r.up, 'bytes': r.bytes, 'people': r.people.length, 'paid': r.paid, 'last': r.lastPaid, 'since': r.since},
       ],
     };
   }
@@ -403,9 +467,13 @@ class Rewards {
       return _answer(r, HttpStatus.badRequest, {'err': 'That relay doesn\'t say whose it is. Set GHOST_REWARD_TO to your Uplink id and GHOST_FED to open on it, restart it, and try again.'});
     }
     if (said.to != who) return _answer(r, HttpStatus.forbidden, {'err': 'That relay names another Uplink id as its keeper. Set GHOST_REWARD_TO to yours.'});
+    final person = personOf == null ? who : personOf!(who);
+    if (person == null) {
+      return _answer(r, HttpStatus.forbidden, {'err': 'Relays are claimed by an account with a username a month old and a phone number verified a month ago.'});
+    }
     final had = _relays[said.relay];
     if (had != null && had.to != who) return _answer(r, HttpStatus.conflict, {'err': 'That relay is claimed by someone else.'});
-    if (had == null && _relays.values.where((c) => c.to == who).length >= mostPerKeeper) return _answer(r, HttpStatus.tooManyRequests, {'err': 'You have claimed $mostPerKeeper relays already.'});
+    if (had == null && _relays.values.where((c) => c.to == who || (personOf != null && personOf!(c.to) == person)).length >= mostPerKeeper) return _answer(r, HttpStatus.tooManyRequests, {'err': 'You have claimed $mostPerKeeper relays already.'});
     final c = had ?? _Claimed(relay: said.relay, host: host, to: who, since: _now().millisecondsSinceEpoch, day: _day(_now()));
     c.host = host;
     _relays[c.relay] = c;
@@ -429,7 +497,10 @@ class _Claimed {
   final int since;
   int probes = 0, up = 0, bytes = 0, paid = 0, lastPaid = 0;
 
-  Map<String, Object?> toJson() => {'relay': relay, 'host': host, 'to': to, 'since': since, 'day': day, 'probes': probes, 'up': up, 'bytes': bytes, 'paid': paid, 'last': lastPaid, 'was': ?was, 'net': ?net};
+  /// The established people it carried for today, by a short hash, and how many of their bytes count.
+  final Map<String, int> people = {};
+
+  Map<String, Object?> toJson() => {'relay': relay, 'host': host, 'to': to, 'since': since, 'day': day, 'probes': probes, 'up': up, 'bytes': bytes, 'paid': paid, 'last': lastPaid, 'was': ?was, 'net': ?net, 'people': people};
   factory _Claimed.fromJson(Map j) => _Claimed(relay: j['relay'] as String, host: j['host'] as String, to: j['to'] as String, since: (j['since'] as num).toInt(), day: (j['day'] as String?) ?? '')
     ..was = j['was'] is String ? j['was'] as String : null
     ..net = j['net'] is String ? j['net'] as String : null
@@ -437,7 +508,8 @@ class _Claimed {
     ..up = (j['up'] as num?)?.toInt() ?? 0
     ..bytes = (j['bytes'] as num?)?.toInt() ?? 0
     ..paid = (j['paid'] as num?)?.toInt() ?? 0
-    ..lastPaid = (j['last'] as num?)?.toInt() ?? 0;
+    ..lastPaid = (j['last'] as num?)?.toInt() ?? 0
+    ..people.addAll({for (final e in (j['people'] as Map? ?? const {}).entries) e.key as String: (e.value as num).toInt()});
 }
 
 /// What any relay says of its keeper at `GET /reward`: see [Rewards]. None where `GHOST_REWARD_TO` isn't an Uplink id

@@ -35,7 +35,7 @@ import 'ws_door.dart';
 /// - A channel is removed when either end says so (unpairing), or after ninety days unused. One made for pairing
 ///   (`temp`) lives ten minutes at most, goes as soon as both ends have left it, and is never written to disk.
 class Relay {
-  Relay({this.dataDir, DateTime Function()? now, this.verbose = false, this.hub, this.files, this.shares, this.rewards, this.rewardCard, this.stardust, this.feedback, this.market, this.bounty, this.souls, this.peek, this.usage, this.chain, this.hop, this.web, this.appOrigin, this.vpn, WireBudget? wire})
+  Relay({this.dataDir, DateTime Function()? now, this.verbose = false, this.hub, this.files, this.shares, this.rewards, this.rewardCard, this.stardust, this.feedback, this.market, this.bounty, this.souls, this.peek, this.usage, this.chain, this.hop, this.web, this.appOrigin, this.vpn, this.onLoaded, WireBudget? wire})
       : _now = now ?? DateTime.now,
         wire = wire ?? hub?.wire ?? WireBudget.shared;
 
@@ -90,6 +90,11 @@ class Relay {
   /// Stardust to the chain and back (stardust_bridge.dart): `/stardust` on the relay that keeps Stardust, where it is
   /// set up; none where null.
   final StardustBridge? stardust;
+
+  /// Called once what the hub keeps is read (handles.json among it) and before any request is taken: where the
+  /// Stardust buckets are put on (bin/relay.dart), so no request is ever served without them (2026-12-08 audit: a send
+  /// or a welcome in the moments after a restart moved bound and held Stardust as free).
+  final void Function()? onLoaded;
 
   /// Feedback from the app, filed in a Notion board (feedback.dart), served under `/feedback`; none where null.
   final Feedback? feedback;
@@ -159,7 +164,10 @@ class Relay {
     // Nothing waits on what a listener returns: a request's own error, unhandled, would end the relay and every hub
     // connection with it, so each one's is its alone (review, 2026-11-20).
     server.listen((request) => unawaited(_handle(request).catchError((Object _) {})), onError: (_) {});
+    // Nothing is awaited from the bind to here, so no request is taken before the hub has read what it keeps and
+    // [onLoaded] has run.
     hub?.start();
+    onLoaded?.call();
     await files?.start();
     await shares?.start();
     await rewards?.start();

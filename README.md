@@ -551,19 +551,28 @@ was thought of. On this side, each part off unless its setting is on (`deploy/re
   (`admin-fake-invite`).
 - **Relays** (`rewards.dart`): a keeper's relay answers `/reward?c=<number>` signed by its federation key, so a file
   can't pass for a relay (`GHOST_REWARDS_SIGNED=1` counts only signed answers); `GHOST_STARDUST_RELAY_POOL` shares a
-  fixed number a day among all relays, one a network and a keeper's by halves.
+  fixed number a day among all relays, one a network and a keeper's by halves. With the buckets on, both are on
+  whatever is set (a pool of 5,000 if none), a keeper must be an established person (a username a month old and a
+  phone verified a month ago, `GHOST_STARDUST_PHONE_AGE_DAYS`), a person's relays count together, a day pays only where
+  the relay carried for three such people (each for one relay a day, 100 MB each at most), and the network is the
+  address the `/reward` answer came from.
 - **Invites** (`invite_rewards.dart`, `GHOST_STARDUST_INVITES=1`): paid bound when the person invited is active seven
   days in their first 30, and again at 30 days if they write to three established people other than the inviter. Who
   invited whom is the first invite left for the number they verify; a number counts once, ever.
-- **The chain** (`stardust_bridge.dart`, `eip712.dart`): a linked wallet, withdrawals as EIP-712 vouchers the bridge
-  contract mints against, deposits by a one-time code the token burns with, each read only once final and the same at
-  every RPC asked, and an alarm for any claim this relay never signed.
+- **The chain** (`stardust_bridge.dart`, `eip712.dart`, `eth_tx.dart`): a linked wallet, withdrawals as EIP-712
+  vouchers the bridge contract mints against, deposits by a one-time code the token burns with, each read only once
+  final and the same at every RPC asked. A claim this relay never signed (or for another wallet or amount, or one given
+  back) stops the bridge here until a file named `stardust-resume` is put in the data folder, and where
+  `GHOST_STARDUST_GUARDIAN_KEY_FILE` names the bridge's guardian key, pauses the contract too.
 
-On Monad's testnet (chain 10143) since 8 December 2026: `GHOST_STARDUST_TOKEN=0xe91003a0DB71E25B705B2f97fDD03739B4C30ee6`,
-`GHOST_STARDUST_BRIDGE=0x76210Ae6b7b7527da46ec1211ef656bB95590203`, `GHOST_STARDUST_FROM_BLOCK=86458635`. Its RPCs take
-log queries of 100 blocks at most, which is the bridge's window. `tool/stardust_check.dart` runs this relay's own bridge
-code against deployed contracts (a claim, the same voucher refused, a deposit credited once, a cancel, a lapse, the
-alarm) and needs Foundry's `cast` for the transactions; it held on the testnet the day they were deployed.
+On Monad's testnet (chain 10143) since 8 December 2026, deployed again that day after a review:
+`GHOST_STARDUST_TOKEN=0x8df96Ad3F991B50A23D94b5ab51ed87a266b5adB`,
+`GHOST_STARDUST_BRIDGE=0x930E25719b31b4FF3f3F6169518409bfd3Fe2693`, `GHOST_STARDUST_FROM_BLOCK=86469255` (the earlier
+two are paused). Its RPCs take log queries of 100 blocks at most, which is the bridge's window.
+`tool/stardust_check.dart` runs this relay's own bridge code against deployed contracts (a claim, the same voucher
+refused, a deposit credited once, an unknown code kept aside, a cancel, a lapse, the alarm stopping the bridge here and
+the guardian pausing the contract, `--guardian-key`) and needs Foundry's `cast` for the transactions; it held on the
+testnet against these addresses.
 
 ## On our server
 

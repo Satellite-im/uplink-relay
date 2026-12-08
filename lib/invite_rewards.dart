@@ -119,6 +119,16 @@ class InviteRewards {
 
   static String _day(DateTime at) => at.toUtc().toIso8601String().substring(0, 10);
 
+  /// Numbers verified here already ([hashes]: handles.dart's phoneKeys, at start): seen, so none of them is a new
+  /// person's (2026-12-08 audit: a number verified before invite rewards were on, moved to a fresh account, counted
+  /// as new).
+  void seen(Iterable<String> hashes) {
+    for (final h in hashes) {
+      if (_seen.add(h)) _dirty = true;
+    }
+    save();
+  }
+
   /// [by] left an invite for the number whose hash is [hash] (invites.dart). The first stands.
   void left(String by, String hash) {
     if (_seen.contains(hash) || _left.containsKey(hash)) return;
@@ -148,10 +158,11 @@ class InviteRewards {
   /// their window. Cheap where it is not: one lookup.
   void talked(String from, String to) {
     final i = _invitees[from];
-    if (i == null) return;
+    // Writing to oneself (one's own other devices) is no day active (2026-12-08 audit).
+    if (i == null || to == from) return;
     final day = _day(_now());
     if (i.days.add(day)) _dirty = true;
-    if (to == from || to == i.by || i.people.length >= peopleForB) return;
+    if (to == i.by || i.people.length >= peopleForB) return;
     final someone = whoOf(to);
     if (someone == null || someone == i.someone || !established(to)) return;
     if (i.people.add(hexOf(sha256(utf8.encode('${i.salt}|$someone'))).substring(0, 16))) _dirty = true;
@@ -165,9 +176,11 @@ class InviteRewards {
     for (final e in _invitees.entries.toList()) {
       final id = e.key, i = e.value;
       final age = now - i.at;
-      if (!i.paidA && i.days.length >= daysForA && age <= window.inMilliseconds) {
-        i.paidA = true;
-        _pay(i.by, i.someone, id, 'A', forInviterA, 'Someone you invited is using Uplink');
+      if (!i.reachedA && i.days.length >= daysForA && age <= window.inMilliseconds) {
+        i.reachedA = true;
+        // B is paid only where A was: an inviter past the caps for A is past them for B too (2026-12-08 audit: B had
+        // none).
+        i.paidA = _pay(i.by, i.someone, id, 'A', forInviterA, 'Someone you invited is using Uplink');
         giveBound(id, forInvitee, 'Welcome: you were invited');
         _paid.add(_Paid(to: id, someone: '', invitee: id, which: 'invitee', n: forInvitee, at: now));
       }
@@ -182,18 +195,20 @@ class InviteRewards {
     save();
   }
 
-  /// Pays [inviter] for [invitee]'s milestone [which], within the caps and while they are still someone established.
-  void _pay(String inviter, String someone, String invitee, String which, int n, String why) {
+  /// Pays [inviter] for [invitee]'s milestone [which], within the caps and while they are still someone established:
+  /// whether it did.
+  bool _pay(String inviter, String someone, String invitee, String which, int n, String why) {
     final now = _now().millisecondsSinceEpoch;
-    if (!established(inviter) || whoOf(inviter) != someone) return;
+    if (!established(inviter) || whoOf(inviter) != someone) return false;
     final mine = _paid.where((p) => p.someone == someone && p.which == 'A');
     if (which == 'A') {
-      if (mine.where((p) => now - p.at <= const Duration(days: 30).inMilliseconds).length >= mostIn30Days) return;
-      if (_year(someone, now) >= mostInAYear) return;
+      if (mine.where((p) => now - p.at <= const Duration(days: 30).inMilliseconds).length >= mostIn30Days) return false;
+      if (_year(someone, now) >= mostInAYear) return false;
     }
     giveBound(inviter, n, why);
     _paid.add(_Paid(to: inviter, someone: someone, invitee: invitee, which: which, n: n, at: now));
     if (which == 'A') (_yearly[someone] ??= []).add(now);
+    return true;
   }
 
   /// How many people [someone] was paid for (milestone A) in the last year. [_paid] is kept only [takeBackFor], so the
@@ -240,7 +255,7 @@ class InviteRewards {
   Map<String, Object?>? standing(String id) {
     final i = _invitees[id];
     if (i == null) return null;
-    return {'days': i.days.length, 'need': daysForA, 'paidA': i.paidA, 'until': i.at + window.inMilliseconds};
+    return {'days': i.days.length, 'need': daysForA, 'paidA': i.reachedA, 'until': i.at + window.inMilliseconds};
   }
 }
 
@@ -250,13 +265,25 @@ class _Invitee {
   final String someone, salt;
   final int at;
   final Set<String> days = {}, people = {};
-  bool paidA = false;
 
-  Map<String, Object?> toJson() => {'by': by, 'someone': someone, 'at': at, 'salt': salt, 'days': days.toList(), 'people': people.toList(), 'paidA': paidA};
+  /// Milestone A was reached (the person invited was paid), and the inviter paid for it.
+  bool reachedA = false, paidA = false;
+
+  Map<String, Object?> toJson() => {
+    'by': by,
+    'someone': someone,
+    'at': at,
+    'salt': salt,
+    'days': days.toList(),
+    'people': people.toList(),
+    'paidA': paidA,
+    'reachedA': reachedA,
+  };
   factory _Invitee.fromJson(Map j) => _Invitee(by: j['by'] as String, someone: j['someone'] as String, at: (j['at'] as num).toInt(), salt: j['salt'] as String)
     ..days.addAll((j['days'] as List? ?? const []).cast<String>())
     ..people.addAll((j['people'] as List? ?? const []).cast<String>())
-    ..paidA = j['paidA'] == true;
+    ..paidA = j['paidA'] == true
+    ..reachedA = j['reachedA'] == true || j['paidA'] == true;
 }
 
 class _Paid {

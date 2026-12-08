@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:ghost_relay/eip712.dart';
+import 'package:ghost_relay/eth_tx.dart';
 import 'package:ghost_relay/secp256k1.dart';
 import 'package:ghost_relay/stardust_bridge.dart';
 
@@ -12,7 +13,8 @@ import 'package:ghost_relay/stardust_bridge.dart';
 ///
 ///     dart run tool/stardust_check.dart --rpc https://testnet-rpc.monad.xyz --token 0x… --bridge 0x… \
 ///       --from-block <the deploy block> --signer-key ~/.config/uplink/stardust/signer.key \
-///       --mnemonic ~/.config/uplink/stardust/mnemonic.txt [--chain 10143] [--owner-index 0] [--holder-index 3]
+///       --mnemonic ~/.config/uplink/stardust/mnemonic.txt [--chain 10143] [--owner-index 0] [--holder-index 3] \
+///       [--guardian-key ~/.config/uplink/stardust/guardian.key]
 ///
 /// The relay's code is the one a relay runs (StardustBridge, RpcChain, the voucher's signing); only its ledger is kept
 /// in memory here, one person with 10,000 free Stardust. Transactions go out with Foundry's `cast`, from the
@@ -22,7 +24,9 @@ import 'package:ghost_relay/stardust_bridge.dart';
 /// What it checks, in order: a wallet links; a voucher is signed, claimed, and the tokens arrive; the same voucher is
 /// refused the second time; the relay reads the claim as its own; a deposit with a code is credited once, and one with
 /// a code nobody was given is kept aside; a voucher cancelled on the chain is given back; one left to lapse is given
-/// back once a final block is past its deadline; a voucher signed with the key but not by this relay sounds the alarm.
+/// back once a final block is past its deadline; a voucher signed with the key but not by this relay sounds the alarm
+/// and stops the bridge here; and, given the guardian's key, the alarm pauses the contract (the owner unpauses it
+/// after, so the bridge is left as it was found).
 Future<void> main(List<String> args) async {
   final a = _args(args);
   String need(String name) => a[name] ?? (throw ArgumentError('--$name is needed'));
@@ -45,6 +49,10 @@ Future<void> main(List<String> args) async {
   final cast = _Cast(rpc, mnemonic);
   final owner = await cast.address(ownerIndex), holder = (await cast.address(holderIndex)).toLowerCase();
   final holderKey = Eip712.unhex(await cast.privateKey(holderIndex));
+  final guardianFile = a['guardian-key'];
+  final guardian = guardianFile == null
+      ? null
+      : StardustGuardian(chainId: chainId, bridge: config.bridge, rpc: [rpc], key: Eip712.unhex(File(_home(guardianFile)).readAsStringSync().trim()));
 
   // One person's ledger, as handles.dart keeps it.
   const id = 'check-person';
@@ -68,6 +76,7 @@ Future<void> main(List<String> args) async {
     whoOf: (_) => 'check-someone',
     sinceOf: (_) => DateTime(2020),
     alarm: alarms.add,
+    guardian: guardian,
   );
 
   _say('chain $chainId at $rpc; token ${config.token}, bridge ${config.bridge}');
@@ -79,6 +88,14 @@ Future<void> main(List<String> args) async {
   if (BigInt.parse(await cast.run(['balance', holder])) < BigInt.from(10).pow(17)) {
     await cast.send(ownerIndex, [holder, '--value', '0.2ether']);
     _say('sent the holder 0.2 for gas');
+  }
+  if (guardian != null) {
+    final onChainGuardian = (await cast.call(config.bridge, 'guardian()(address)')).toLowerCase();
+    _check(onChainGuardian == guardian.address.toLowerCase(), 'the bridge\'s guardian is the key given ($onChainGuardian)');
+    if (BigInt.parse(await cast.run(['balance', guardian.address])) < BigInt.from(5) * BigInt.from(10).pow(16)) {
+      await cast.send(ownerIndex, [guardian.address, '--value', '0.1ether']);
+      _say('sent the guardian 0.1 for gas');
+    }
   }
 
   // 1. A wallet links.
@@ -163,6 +180,13 @@ Future<void> main(List<String> args) async {
     return alarms.isNotEmpty;
   });
   _say(alarms.first);
+  _check(bridge.stopped != null && bridge.withdraw(id, 1000, 'check-4').error == 'paused', 'and the bridge here stops: nothing is withdrawn');
+  if (guardian != null) {
+    await _until('the guardian\'s key paused the contract', () async => (await cast.call(config.bridge, 'paused()(bool)')) == 'true');
+    _say(alarms.last);
+    await cast.send(ownerIndex, [config.bridge, 'unpause()']);
+    _check((await cast.call(config.bridge, 'paused()(bool)')) == 'false', 'the owner unpaused it again');
+  }
 
   _say('all held. The person ends with $free free (10000 - 1000 claimed + 400 deposited).');
   _check(free == 9400, 'the ledger adds up');

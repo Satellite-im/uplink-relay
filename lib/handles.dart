@@ -355,7 +355,7 @@ class Handles {
     buckets?.spent(id, price, soulsOf(id));
     mine.add(item);
     _grant(id, {'souls': -price, 'why': 'Shop: $item', 'by': 'shop'});
-    _changed();
+    _ledgerChanged();
     return (error: null, again: false);
   }
 
@@ -368,7 +368,7 @@ class Handles {
     _souls[id] = soulsOf(id) - n;
     buckets?.spent(id, n, soulsOf(id));
     _grant(id, {'souls': -n, 'why': why.length > 200 ? why.substring(0, 200) : why, 'by': 'vpn'});
-    _changed();
+    _ledgerChanged();
     _here[id]?.call(_soulsMessage(id));
     return soulsOf(id);
   }
@@ -399,6 +399,7 @@ class Handles {
     _souls[id] = soulsOf(id) + welcome;
     buckets?.bind(id, welcome);
     _grant(id, {'souls': welcome, 'why': welcomeWhy, 'by': 'welcome'});
+    if (buckets != null) save();
     final gift = _keepUnseen(id, {'souls': welcome, 'why': welcomeWhy});
     _here[id]?.call(_soulsMessage(id, got: welcome, why: welcomeWhy, gift: gift));
     return true;
@@ -410,7 +411,7 @@ class Handles {
     _souls[to] = soulsOf(to) + n;
     buckets?.bind(to, n);
     _grant(to, {'souls': n, 'why': why.length > 200 ? why.substring(0, 200) : why, 'by': 'bounty'});
-    _changed();
+    _ledgerChanged();
     _here[to]?.call(_soulsMessage(to, got: n, why: why));
     return soulsOf(to);
   }
@@ -418,15 +419,17 @@ class Handles {
   // --- Stardust in and out of the buckets (stardust_buckets.dart). Each is kept and told as a bounty is. ------------
 
   /// Stardust [to] earned (a relay's day, a reward): held for [hold] under [ref] where buckets are on, so it can be
-  /// taken back until then; what it owes is paid from it first. Their total after.
+  /// taken back until then; what it owes is paid from it first. The whole of it is held under [ref], the part that paid
+  /// a debt too, so taking it back owes that part again (2026-12-08 audit: fake earnings could pay a debt and stay
+  /// paid). Their total after.
   int earn(String to, int n, String why, {required Duration hold, required String ref}) {
     if (n <= 0) return soulsOf(to);
     final b = buckets;
     final left = b == null ? n : b.payDebt(to, n);
     _souls[to] = soulsOf(to) + left;
-    b?.hold(to, left, hold: hold, ref: ref);
+    b?.hold(to, left, of: n, hold: hold, ref: ref);
     _grant(to, {'souls': n, 'why': _short(why), 'by': 'earned', if (left != n) 'owed': n - left});
-    _changed();
+    _ledgerChanged();
     _here[to]?.call(_soulsMessage(to, got: n, why: why));
     return soulsOf(to);
   }
@@ -466,20 +469,24 @@ class Handles {
     if (take == 0 && b.debtOf(id) == 0) return 0;
     _souls[id] = soulsOf(id) - take;
     _grant(id, {'souls': -take, 'why': _short(why), 'by': 'clawback', 'ref': ref});
-    _changed();
+    _ledgerChanged();
     _here[id]?.call(_soulsMessage(id));
     return take;
   }
 
-  /// Takes up to [n] from [id] whatever bucket it is in, bound first (a gift given back: an invite found fake). How
-  /// much was taken.
+  /// Takes up to [n] from [id] whatever bucket it is in, bound first (a gift given back: an invite found fake); what
+  /// it no longer has (spent, or sent on) is owed, where buckets are on. How much was taken.
   int takeBack(String id, int n, String why) {
     final take = min(max(0, n), soulsOf(id));
-    if (take == 0) return 0;
+    if (n > take) buckets?.owe(id, n - take);
+    if (take == 0) {
+      if (n > 0 && buckets != null) save();
+      return 0;
+    }
     _souls[id] = soulsOf(id) - take;
     buckets?.spent(id, take, soulsOf(id));
     _grant(id, {'souls': -take, 'why': _short(why), 'by': 'taken back'});
-    _changed();
+    _ledgerChanged();
     _here[id]?.call(_soulsMessage(id));
     return take;
   }
@@ -491,7 +498,7 @@ class Handles {
     buckets?.bind(to, n);
     _grant(to, {'souls': n, 'why': _short(why), 'by': 'gift'});
     final gift = _keepUnseen(to, {'souls': n, 'why': _short(why)});
-    _changed();
+    _ledgerChanged();
     _here[to]?.call(_soulsMessage(to, got: n, why: why, gift: gift));
     return soulsOf(to);
   }
@@ -731,6 +738,36 @@ class Handles {
   /// number (invites.dart).
   String? phoneKeyOf(String id) => _links[id]?['phone']?['k'];
 
+  /// The day [id] verified the number it holds, or null where it holds none. A number linked before links kept their
+  /// day (2026-11) is as old as can be.
+  DateTime? phoneSinceOf(String id) {
+    final link = _links[id]?['phone'];
+    if (link == null || link['k'] == null) return null;
+    final at = link['at'];
+    return (at == null ? null : DateTime.tryParse('${at}T00:00:00Z')) ?? DateTime.utc(2000);
+  }
+
+  /// Every number's hash verified here now (invite_rewards.dart: a number verified before invite rewards were on was
+  /// seen all the same).
+  Iterable<String> get phoneKeys sync* {
+    for (final links in _links.values) {
+      final k = links['phone']?['k'];
+      if (k != null) yield k;
+    }
+  }
+
+  /// Who [id] is, where it is an established person: a username held [age] and a number verified [age] ago, both, said
+  /// as its number ('phone|<hash>', as [whoOf]); null otherwise. What pays for a relay's keeper, and the people a relay
+  /// carried for, are counted by this (rewards.dart), and an inviter's (invite_rewards.dart): a fresh key, a fresh
+  /// username or a number verified yesterday count for nothing (2026-12-08 audit).
+  String? establishedPerson(String id, {Duration age = const Duration(days: 30)}) {
+    final phone = phoneKeyOf(id), since = sinceOf(id), verified = phoneSinceOf(id);
+    if (phone == null || since == null || verified == null) return null;
+    final now = _now();
+    if (now.difference(since) < age || now.difference(verified) < age) return null;
+    return 'phone|$phone';
+  }
+
   /// Who [id] is beyond its key, for counting what it may leave on the relay (invites.dart): the number it verified
   /// by a texted code, else an account it linked by signing in there, else null. A fresh key costs nothing, so a limit
   /// counted by key is no limit; a number or an account costs something to have, and a new key that proves the same
@@ -930,6 +967,10 @@ class Handles {
 
   /// Something kept has changed: written within two seconds, once for a run of changes.
   void _changed() => _saver ??= Timer(const Duration(seconds: 2), save);
+
+  /// Someone's Stardust changed: where the buckets are on, written now, since stardust.json is written at once and a
+  /// crash between the two would leave a total whose bound part was forgotten, free to withdraw (2026-12-08 audit).
+  void _ledgerChanged() => buckets != null ? save() : _changed();
 
   /// Forgets sign-ins that were started and never finished, and codes by text that have run out.
   void sweep() {
@@ -1254,7 +1295,7 @@ class Handles {
               final short = why.length > 200 ? why.substring(0, 200) : why;
               _grant(to, {'souls': n, 'why': short});
               final gift = _keepUnseen(to, {'souls': n, 'why': short});
-              _changed();
+              _ledgerChanged();
               _here[to]?.call(_soulsMessage(to, got: n, why: short, gift: gift));
               tell({'dir': 'admin-give', 'ok': true, 'to': to, 'n': soulsOf(to)});
             // Stardust's buckets (stardust_buckets.dart): bound Stardust freed (earned before they were on), what a relay
@@ -1265,7 +1306,7 @@ class Handles {
               if (buckets == null || to is! String || n is! int || n <= 0) return tell({'dir': 'admin-release', 'ok': false, 'err': 'Stardust buckets are off, or that is not a number.'});
               final freed = buckets!.release(to, n);
               _grant(to, {'souls': 0, 'why': 'Freed $freed', 'by': 'release'});
-              _changed();
+              _ledgerChanged();
               tell({'dir': 'admin-release', 'ok': true, 'to': to, 'freed': freed, 'buckets': buckets!.said(to, soulsOf(to))});
             case 'admin-clawback':
               final to = said['to'], ref = said['ref'];
@@ -1636,7 +1677,7 @@ class Handles {
       }
     }
     if (_welcomed.contains(from)) _welcomed.add(to);
-    _changed();
+    _ledgerChanged();
     _here[to]?.call(_soulsMessage(to));
     _say('${from.substring(0, 6)}\'s souls and things moved to ${to.substring(0, 6)}');
   }
