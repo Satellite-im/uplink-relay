@@ -15,6 +15,7 @@ import 'package:ghost_relay/handles.dart';
 import 'package:ghost_relay/pushes.dart';
 import 'package:ghost_relay/hub.dart';
 import 'package:ghost_relay/invites.dart';
+import 'package:ghost_relay/invite_rewards.dart';
 import 'package:ghost_relay/invite_words.dart';
 import 'package:ghost_relay/market.dart';
 import 'package:ghost_relay/moves.dart';
@@ -26,6 +27,8 @@ import 'package:ghost_relay/peek.dart';
 import 'package:ghost_relay/usage_pass.dart';
 import 'package:ghost_relay/relay.dart';
 import 'package:ghost_relay/souls_send.dart';
+import 'package:ghost_relay/stardust_bridge.dart';
+import 'package:ghost_relay/stardust_buckets.dart';
 import 'package:ghost_relay/turn.dart';
 import 'package:ghost_relay/settings_file.dart';
 import 'package:ghost_relay/web_app.dart';
@@ -195,18 +198,90 @@ Future<void> _main(List<String> args) async {
   // Stardust for running a relay (rewards.dart). GHOST_REWARDS=1 on the relay that keeps Stardust (satellite.im): it pays
   // keepers of relays it links with, counted from what it carries with them. GHOST_REWARD_TO=<Uplink id> on a keeper's
   // own relay, with GHOST_FED on: it says at /reward whose it is, so they can claim it in the app.
-  final rewards = env['GHOST_REWARDS'] == '1' ? Rewards(dataDir: data, give: handles.giveBounty, here: (r) => federation?.linkedTo(r) ?? false) : null;
+  //
+  // Stardust's buckets (stardust_buckets.dart; the app's docs/stardust_token.md): GHOST_STARDUST=1 on the relay that
+  // keeps Stardust. Gifts (the welcome, bounties, the admin page's, invite rewards) are bound and never leave the app,
+  // relay rewards are held 30 days, and only what is free may be withdrawn to the chain. The balances there are when
+  // it is first turned on are all bound (once, after handles.json is read: below). Off, everything is as it was.
+  final buckets = env['GHOST_STARDUST'] == '1' ? StardustBuckets(dataDir: data) : null;
+  // With it, relay rewards (GHOST_REWARDS=1) are held under the relay's name; GHOST_STARDUST_RELAY_POOL=<n> shares n a
+  // day among all relays (rewards.dart's pool); GHOST_REWARDS_SIGNED=1 counts a relay up only where it signs its answer;
+  // GHOST_REWARDS_UNPAID=<name,…> are relays never paid (the project's own).
+  final rewards = env['GHOST_REWARDS'] == '1'
+      ? Rewards(
+          dataDir: data,
+          give: handles.giveBounty,
+          here: (r) => federation?.linkedTo(r) ?? false,
+          earn: buckets == null ? null : (to, n, why, ref) => handles.earn(to, n, why, hold: const Duration(days: 30), ref: ref),
+          pool: int.tryParse((env['GHOST_STARDUST_RELAY_POOL'] ?? '').trim()),
+          signedOnly: env['GHOST_REWARDS_SIGNED'] == '1',
+          unpaid: {for (final n in (env['GHOST_REWARDS_UNPAID'] ?? '').split(',')) if (n.trim().isNotEmpty) n.trim()},
+        )
+      : null;
   if (rewards != null) federation?.onCarried = rewards.carried;
   // A keeper who moved to new keys: their claimed relays go to the new id once the move's window closes.
   if (rewards != null) hub.onSettled.add(rewards.moveKeeper);
-  final rewardCard = RewardCard.from(env, federation == null ? null : () => federation.id);
+  // A keeper's relay answers /reward signed by its federation key, over the asker's number (rewards.dart).
+  final rewardCard = RewardCard.from(env, federation == null ? null : () => federation.id, sign: federation?.signReward, key: federation == null ? null : () => federation.key);
+  // Stardust for inviting (invite_rewards.dart): GHOST_STARDUST_INVITES=1, with the buckets on. Paid bound, on
+  // milestones of the person invited using Uplink, never for a sign-up.
+  final inviteRewards = buckets != null && env['GHOST_STARDUST_INVITES'] == '1'
+      ? InviteRewards(
+          dataDir: data,
+          giveBound: handles.giveBound,
+          takeBack: handles.takeBack,
+          phoneKeyOf: handles.phoneKeyOf,
+          whoOf: handles.whoOf,
+          sinceOf: handles.sinceOf,
+          established: (id) {
+            final since = handles.sinceOf(id);
+            return handles.phoneKeyOf(id) != null && since != null && DateTime.now().difference(since) >= InviteRewards.inviterAge;
+          },
+        )
+      : null;
+  if (inviteRewards != null) {
+    inviteRewards.load();
+    invites.onLeft = inviteRewards.left;
+    handles.onPhone = (id, phone) => inviteRewards.verified(id, phone);
+    handles.fakeInvite = inviteRewards.fake;
+    hub.onPeer = inviteRewards.talked;
+    hub.onSettled.add(inviteRewards.moved);
+    Timer.periodic(const Duration(hours: 1), (_) => inviteRewards.tick());
+  }
+  // Stardust to the chain and back (stardust_bridge.dart), with the buckets on, where GHOST_STARDUST_TOKEN,
+  // GHOST_STARDUST_BRIDGE, GHOST_STARDUST_RPC and GHOST_STARDUST_SIGNER_KEY_FILE are all set (and the limits:
+  // StardustConfig.from). A voucher claimed that this relay never signed is said on stderr: pause the bridge.
+  final stardustConfig = buckets == null ? null : StardustConfig.from(env);
+  final stardust = stardustConfig == null
+      ? null
+      : StardustBridge(
+          config: stardustConfig,
+          chain: RpcChain(stardustConfig.rpc),
+          dataDir: data,
+          soulsOf: handles.soulsOf,
+          freeOf: (id) => handles.buckets?.freeOf(id, handles.soulsOf(id)) ?? 0,
+          takeFree: handles.takeFree,
+          creditFree: handles.creditFree,
+          phoneKeyOf: handles.phoneKeyOf,
+          whoOf: handles.whoOf,
+          sinceOf: handles.sinceOf,
+          alarm: (words) => stderr.writeln('STARDUST ALARM: $words'),
+        );
+  if (stardust != null) hub.onSettled.add(stardust.moved);
   // What the app asks of others, passed on so they see this relay's address and not the device's: usage events to
   // PostHog (usage_pass.dart; GHOST_USAGE=off for none, GHOST_USAGE_HOST, GHOST_USAGE_KEYS) and a wallet's questions
   // to a chain's public servers (chain_pass.dart; GHOST_CHAIN=off for none, GHOST_CHAIN_HOSTS).
   final usage = UsagePass.fromEnvironment(env);
   final chain = ChainPass.fromEnvironment(env);
-  final relay = Relay(dataDir: data, verbose: verbose, hub: hub, files: files, shares: Shares(dir: Directory('${data.path}/shares'), files: files), rewards: rewards, rewardCard: rewardCard, feedback: feedback, market: market, bounty: Bounty(key: Bounty.keyFrom(env), give: handles.giveBounty), souls: SoulsSend(send: handles.sendSouls, receiptOf: handles.soulsReceipt, soulsOf: handles.soulsOf), peek: Peek(), usage: usage, chain: chain, hop: hop, web: web, appOrigin: appOrigin);
+  final relay = Relay(dataDir: data, verbose: verbose, hub: hub, files: files, shares: Shares(dir: Directory('${data.path}/shares'), files: files), rewards: rewards, rewardCard: rewardCard, stardust: stardust, feedback: feedback, market: market, bounty: Bounty(key: Bounty.keyFrom(env), give: handles.giveBounty), souls: SoulsSend(send: handles.sendSouls, receiptOf: handles.soulsReceipt, soulsOf: handles.soulsOf), peek: Peek(), usage: usage, chain: chain, hop: hop, web: web, appOrigin: appOrigin);
   final got = await relay.start(host: host, port: port);
+  // handles.json is read as the hub starts: the buckets are turned on after it, the balances there then bound once.
+  if (buckets != null) {
+    buckets
+      ..load()
+      ..seed(handles.balances);
+    handles.buckets = buckets;
+  }
   // A circle relay: a hop that reaches it over a link is a connection to its own hub, made here.
   if (federation != null && fedConfig.grantsFile.isNotEmpty) {
     final self = host == '0.0.0.0' || host == '::' ? InternetAddress.loopbackIPv4.address : host;
