@@ -7,7 +7,7 @@ import 'package:test/test.dart';
 /// and call give the same bytes.
 void main() {
   final two = List<int>.generate(32, (i) => i == 31 ? 2 : 0);
-  const bridge = '0x76210Ae6b7b7527da46ec1211ef656bB95590203';
+  const bridge = '0x76210Ae6b7b7527da46ec1211ef656bB95590203'; // the first testnet bridge, as the vectors were made
   final gwei = BigInt.from(1000000000);
 
   test('signed as cast signs: a pause with a tip', () {
