@@ -27,6 +27,7 @@ import 'package:ghost_relay/peek.dart';
 import 'package:ghost_relay/usage_pass.dart';
 import 'package:ghost_relay/relay.dart';
 import 'package:ghost_relay/souls_send.dart';
+import 'package:ghost_relay/eth_tx.dart';
 import 'package:ghost_relay/stardust_bridge.dart';
 import 'package:ghost_relay/stardust_buckets.dart';
 import 'package:ghost_relay/turn.dart';
@@ -208,15 +209,21 @@ Future<void> _main(List<String> args) async {
   // With it, relay rewards (GHOST_REWARDS=1) are held under the relay's name; GHOST_STARDUST_RELAY_POOL=<n> shares n a
   // day among all relays (rewards.dart's pool); GHOST_REWARDS_SIGNED=1 counts a relay up only where it signs its answer;
   // GHOST_REWARDS_UNPAID=<name,…> are relays never paid (the project's own).
+  //
+  // With the buckets on, the rewards can leave the app, so both are on whatever the environment says: a pool (5,000 a
+  // day unless GHOST_STARDUST_RELAY_POOL says otherwise) and signed answers only (2026-12-08 audit: unset, every stub
+  // was paid in full). Keepers, and the people a relay carried for, are counted as established people either way.
+  final poolSaid = int.tryParse((env['GHOST_STARDUST_RELAY_POOL'] ?? '').trim());
   final rewards = env['GHOST_REWARDS'] == '1'
       ? Rewards(
           dataDir: data,
           give: handles.giveBounty,
           here: (r) => federation?.linkedTo(r) ?? false,
           earn: buckets == null ? null : (to, n, why, ref) => handles.earn(to, n, why, hold: const Duration(days: 30), ref: ref),
-          pool: int.tryParse((env['GHOST_STARDUST_RELAY_POOL'] ?? '').trim()),
-          signedOnly: env['GHOST_REWARDS_SIGNED'] == '1',
+          pool: buckets == null ? poolSaid : (poolSaid != null && poolSaid > 0 ? poolSaid : 5000),
+          signedOnly: buckets != null || env['GHOST_REWARDS_SIGNED'] == '1',
           unpaid: {for (final n in (env['GHOST_REWARDS_UNPAID'] ?? '').split(',')) if (n.trim().isNotEmpty) n.trim()},
+          personOf: handles.establishedPerson,
         )
       : null;
   if (rewards != null) federation?.onCarried = rewards.carried;
@@ -234,14 +241,15 @@ Future<void> _main(List<String> args) async {
           phoneKeyOf: handles.phoneKeyOf,
           whoOf: handles.whoOf,
           sinceOf: handles.sinceOf,
-          established: (id) {
-            final since = handles.sinceOf(id);
-            return handles.phoneKeyOf(id) != null && since != null && DateTime.now().difference(since) >= InviteRewards.inviterAge;
-          },
+          // A username and a number both a month old (2026-12-08 audit: a number verified the day before made anyone
+          // established).
+          established: (id) => handles.establishedPerson(id, age: InviteRewards.inviterAge) != null,
         )
       : null;
   if (inviteRewards != null) {
     inviteRewards.load();
+    // Numbers verified before invite rewards were on are seen too: each was a person's already.
+    inviteRewards.seen(handles.phoneKeys);
     invites.onLeft = inviteRewards.left;
     handles.onPhone = (id, phone) => inviteRewards.verified(id, phone);
     handles.fakeInvite = inviteRewards.fake;
@@ -266,7 +274,11 @@ Future<void> _main(List<String> args) async {
           phoneKeyOf: handles.phoneKeyOf,
           whoOf: handles.whoOf,
           sinceOf: handles.sinceOf,
+          phoneSinceOf: handles.phoneSinceOf,
           alarm: (words) => stderr.writeln('STARDUST ALARM: $words'),
+          // GHOST_STARDUST_GUARDIAN_KEY_FILE: the bridge's guardian key, with a little of the chain's coin for gas. An
+          // alarm then pauses the contract itself, not only the bridge here.
+          guardian: StardustGuardian.from(env, chainId: stardustConfig.chainId, bridge: stardustConfig.bridge, rpc: stardustConfig.rpc),
         );
   if (stardust != null) hub.onSettled.add(stardust.moved);
   // What the app asks of others, passed on so they see this relay's address and not the device's: usage events to
@@ -280,15 +292,18 @@ Future<void> _main(List<String> args) async {
     stderr.writeln('relay: $p');
   }
   final vpn = vpnConfig == null ? null : VpnAuthority(config: vpnConfig, madeDayOf: accounts.madeDayOf, spendStardust: handles.spendSouls, dataDir: data);
-  final relay = Relay(dataDir: data, verbose: verbose, hub: hub, files: files, shares: Shares(dir: Directory('${data.path}/shares'), files: files), rewards: rewards, rewardCard: rewardCard, stardust: stardust, feedback: feedback, market: market, bounty: Bounty(key: Bounty.keyFrom(env), give: handles.giveBounty), souls: SoulsSend(send: handles.sendSouls, receiptOf: handles.soulsReceipt, soulsOf: handles.soulsOf), peek: Peek(), usage: usage, chain: chain, hop: hop, web: web, appOrigin: appOrigin, vpn: vpn);
-  final got = await relay.start(host: host, port: port);
-  // handles.json is read as the hub starts: the buckets are turned on after it, the balances there then bound once.
-  if (buckets != null) {
+  // handles.json is read as the hub starts: the buckets are turned on right after it ([Relay.onLoaded]), before any
+  // request is taken, the balances there then bound once.
+  void bucketsOn() {
+    if (buckets == null) return;
     buckets
       ..load()
       ..seed(handles.balances);
     handles.buckets = buckets;
   }
+
+  final relay = Relay(onLoaded: bucketsOn, dataDir: data, verbose: verbose, hub: hub, files: files, shares: Shares(dir: Directory('${data.path}/shares'), files: files), rewards: rewards, rewardCard: rewardCard, stardust: stardust, feedback: feedback, market: market, bounty: Bounty(key: Bounty.keyFrom(env), give: handles.giveBounty), souls: SoulsSend(send: handles.sendSouls, receiptOf: handles.soulsReceipt, soulsOf: handles.soulsOf), peek: Peek(), usage: usage, chain: chain, hop: hop, web: web, appOrigin: appOrigin, vpn: vpn);
+  final got = await relay.start(host: host, port: port);
   // A circle relay: a hop that reaches it over a link is a connection to its own hub, made here.
   if (federation != null && fedConfig.grantsFile.isNotEmpty) {
     final self = host == '0.0.0.0' || host == '::' ? InternetAddress.loopbackIPv4.address : host;

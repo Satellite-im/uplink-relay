@@ -2048,7 +2048,7 @@ class Federation {
     out.flying = link;
     out.sentAt = _now();
     link.used = out.sentAt!;
-    onCarried?.call(link.id, out.packet.length + perPacket);
+    onCarried?.call(link.id, out.packet.length + perPacket, out.to);
     try {
       link.socket.add(Uint8List.fromList([...head.buffer.asUint8List(), ..._unhex(out.to), ..._unhex(out.from), if (out.kind == toRelayVia) ..._unhex(out.relay!), ...out.packet]));
     } catch (_) {}
@@ -2157,9 +2157,9 @@ class Federation {
   /// with when.
   final List<_Link> _links = [];
 
-  /// Told of every packet passed to or taken from another relay over a link: that relay's name and the bytes
-  /// (rewards.dart counts what each claimed relay carried).
-  void Function(String relay, int bytes)? onCarried;
+  /// Told of every packet passed to or taken from another relay over a link: that relay's name, the bytes, and who on
+  /// that relay's side it was for or from (rewards.dart counts what each claimed relay carried, and for whom).
+  void Function(String relay, int bytes, String who)? onCarried;
 
   /// Whether a relay of that name is linked to this one now.
   bool linkedTo(String relay) => _links.any((l) => l.id == relay);
@@ -3006,7 +3006,7 @@ class Federation {
       }
     }
     // Handed to their devices here or kept for them, exactly as one from a connection here.
-    onCarried?.call(link.id, packet.length + perPacket);
+    onCarried?.call(link.id, packet.length + perPacket, from);
     final did = _deliver(to, from, packet);
     answer(did, did == null ? 'full' : null);
   }

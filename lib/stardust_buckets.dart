@@ -40,17 +40,29 @@ class StardustBuckets {
 
   File? get _file => dataDir == null ? null : File('${dataDir!.path}/stardust.json');
 
-  /// Reads `stardust.json`, where there is one.
+  /// Reads `stardust.json`, where there is one. All of it or none: a file that can't be read whole is taken as none,
+  /// [seeded] stays false and [seed] binds every balance again, so what can't be read is bound, never free (2026-12-08
+  /// audit: a file read partway kept `seeded` and lost the bound after it).
   void load() {
     final file = _file;
     if (file == null || !file.existsSync()) return;
     try {
       final j = jsonDecode(file.readAsStringSync()) as Map;
+      final bound = <String, int>{}, debt = <String, int>{};
+      final held = <String, List<_Held>>{};
+      (j['bound'] as Map? ?? const {}).forEach((id, n) => bound[id as String] = (n as num).toInt());
+      (j['debt'] as Map? ?? const {}).forEach((id, n) => debt[id as String] = (n as num).toInt());
+      (j['held'] as Map? ?? const {}).forEach((id, list) => held[id as String] = [for (final h in list as List) _Held.fromJson(h as Map)]);
+      _bound.addAll(bound);
+      _debt.addAll(debt);
+      _held.addAll(held);
       seeded = j['seeded'] == true;
-      (j['bound'] as Map? ?? const {}).forEach((id, n) => _bound[id as String] = (n as num).toInt());
-      (j['debt'] as Map? ?? const {}).forEach((id, n) => _debt[id as String] = (n as num).toInt());
-      (j['held'] as Map? ?? const {}).forEach((id, list) => _held[id as String] = [for (final h in list as List) _Held.fromJson(h as Map)]);
-    } catch (_) {}
+    } catch (e) {
+      stderr.writeln('stardust: stardust.json could not be read ($e): every balance is bound again');
+      try {
+        file.copySync('${file.path}.unread-${_now().millisecondsSinceEpoch}');
+      } catch (_) {}
+    }
   }
 
   void _save() {
@@ -109,10 +121,19 @@ class StardustBuckets {
     _save();
   }
 
-  /// [n] came to [id] earned, held for [hold] under [ref] (what it was for, as [clawback] will name it).
-  void hold(String id, int n, {required Duration hold, required String ref}) {
+  /// [n] came to [id] earned, held for [hold] under [ref] (what it was for, as [clawback] will name it). [of] is what
+  /// was earned, where some of it paid a debt and only [n] came to the total: taken back, all of [of] is owed.
+  void hold(String id, int n, {int? of, required Duration hold, required String ref}) {
+    final whole = max(n, of ?? n);
+    if (whole <= 0) return;
+    (_held[id] ??= []).add(_Held(n: max(0, n), of: whole, until: _now().add(hold).millisecondsSinceEpoch, ref: ref));
+    _save();
+  }
+
+  /// [id] owes [n] more: a gift taken back after it was spent or sent on (handles.dart's takeBack).
+  void owe(String id, int n) {
     if (n <= 0) return;
-    (_held[id] ??= []).add(_Held(n: n, of: n, until: _now().add(hold).millisecondsSinceEpoch, ref: ref));
+    _debt[id] = debtOf(id) + n;
     _save();
   }
 
@@ -190,7 +211,8 @@ class StardustBuckets {
 
   /// Takes back what [id] was given under [ref] (refs that start with it, so `relay:abc` takes every day of that
   /// relay), where it is still held. [total] is what [id] has now. Answers how much the caller must take from the total
-  /// now; whatever of it had been spent and can't be taken is owed as debt.
+  /// now: from what is held and free, never from what is bound (2026-12-08 audit: bound gifts, farmed and sent in,
+  /// could stand in for spent earnings and leave no debt). Whatever of it had been spent and can't be taken is owed.
   int clawback(String id, String ref, int total) {
     _vest(id);
     final held = _held[id];
@@ -203,7 +225,7 @@ class StardustBuckets {
     });
     if (held.isEmpty) _held.remove(id);
     if (owed == 0) return 0;
-    final take = min(owed, max(0, total));
+    final take = min(owed, max(0, total - boundOf(id)));
     if (owed > take) _debt[id] = debtOf(id) + owed - take;
     _fit(id, total - take);
     _save();

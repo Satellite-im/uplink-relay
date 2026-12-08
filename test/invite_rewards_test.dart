@@ -147,6 +147,33 @@ void main() {
     }
     expect(given.where((g) => g.$1 == maya).length, 10);
     expect(given.where((g) => g.$1 != maya).length, 12, reason: 'each person invited still gets theirs');
+    // B, 30 days on, for the ten A was paid for and not the two past the cap.
+    for (var d = 0; d < 3; d++) {
+      for (var i = 0; i < 12; i++) {
+        for (final t in [bo, cy]) {
+          rewards.talked('k$i', t);
+        }
+      }
+    }
+    clock = clock.add(const Duration(days: 24));
+    rewards.tick();
+    expect(given.where((g) => g.$1 == maya).length, 20);
+  });
+
+  test('writing to oneself is no day active', () {
+    expect(join(), isTrue);
+    for (var d = 0; d < 7; d++) {
+      rewards.talked(kevin, kevin);
+      clock = clock.add(const Duration(days: 1));
+      rewards.tick();
+    }
+    expect(rewards.standing(kevin)!['days'], 0);
+    expect(given, isEmpty);
+  });
+
+  test('a number verified before invite rewards were on is seen: it brings no reward', () {
+    rewards.seen(['pk']);
+    expect(join(), isFalse);
   });
 
   test('found fake: what was paid for them is taken back, from both', () {

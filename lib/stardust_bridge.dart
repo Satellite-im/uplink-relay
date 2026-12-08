@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math';
 
 import 'eip712.dart';
+import 'eth_tx.dart';
 import 'files.dart';
 import 'files_roster.dart';
 import 'keccak.dart';
@@ -31,13 +32,15 @@ import 'sha256.dart';
 ///   `sendToApp(code, amount)`, which burns whole tokens and says so in a `SentToApp` event. That event, read from the
 ///   token's own address once it is final and the same at every RPC asked, credits the code's account, once.
 /// - **Cancelled** on the chain by the bridge's owner or signer (`Cancelled`): given back as soon as that is final.
-/// - **Watched**: every `Claimed` event the bridge makes is checked against the vouchers signed here. One this relay
-///   never signed means its key was taken: [StardustBridge.alarm] says so, for whoever holds the bridge's guardian key
-///   to pause it.
+/// - **Watched**: every `Claimed` event the bridge makes is checked against the vouchers signed here, its id, wallet
+///   and amount. One this relay never signed (or signed for another wallet or amount) means its key was taken: the
+///   bridge here stops ([stopped]: no withdrawing, no reading, until whoever looks after the relay puts a file named
+///   `stardust-resume` in its data folder), [StardustBridge.alarm] says so, and where the relay holds the bridge's
+///   guardian key ([guardian], eth_tx.dart) it pauses the contract itself.
 ///
-/// What the chain sees: a voucher's id is a random number, and a deposit's code is used once, so no Uplink id is ever
-/// on it, and two withdrawals of one person can't be tied together by it. Which wallet belongs to which account is kept
-/// only here.
+/// What the chain sees: a voucher's id is a random number, and a deposit's code is the app's to use once (a second
+/// deposit with it is still credited, but ties the two together on the chain), so no Uplink id is ever on it. Which
+/// wallet belongs to which account is kept only here.
 ///
 /// Each route is a POST with a small JSON body, signed by the asker's own hub key as souls_send.dart's are, under the
 /// words [StardustBridge.signedWords]. `GET /stardust` says, to anyone, whether it is on, where, and its rules.
@@ -52,8 +55,10 @@ class StardustBridge {
     required this.phoneKeyOf,
     required this.whoOf,
     required this.sinceOf,
+    this.phoneSinceOf,
     this.dataDir,
     this.alarm,
+    this.guardian,
     DateTime Function()? now,
     Random? random,
   }) : _now = now ?? DateTime.now,
@@ -73,8 +78,16 @@ class StardustBridge {
   final String? Function(String id) whoOf;
   final DateTime? Function(String id) sinceOf;
 
+  /// handles.dart: the day [id] verified the number it holds. Where set, a number verified less than
+  /// [StardustConfig.phoneAge] ago doesn't let it withdraw (2026-12-08 audit: a number moved to an account the day
+  /// before counted as a new person, and its limits as new ones).
+  final DateTime? Function(String id)? phoneSinceOf;
+
   /// Told what must reach a person at once: a voucher claimed that was never signed here.
   final void Function(String words)? alarm;
+
+  /// Pauses the bridge contract with its guardian key (eth_tx.dart), where this relay holds it: the alarm's own hand.
+  final StardustPause? guardian;
   final DateTime Function() _now;
   final Random _random;
 
@@ -91,8 +104,9 @@ class StardustBridge {
   /// A wallet's link is signed within this of the relay's clock.
   static const linkSkew = Duration(minutes: 10);
 
-  /// One whole Stardust in the token's smallest units (18 places).
+  /// One whole Stardust in the token's smallest units (18 places), and the most there can ever be (the token's cap).
   static final BigInt unit = BigInt.from(10).pow(18);
+  static final BigInt maxSupply = BigInt.from(1000000000);
 
   /// The words a request's key signs ([path] as the relay is asked for it).
   static String signedWords(String path, int time, String bodySha) => 'ghost-stardust v1\nPOST\n$path\n$time\n$bodySha';
@@ -120,6 +134,9 @@ class StardustBridge {
     'all_today': 'Withdrawals are full for today. Try again tomorrow.',
     'not_free': 'Not enough of your stardust can be withdrawn. Gifts stay in the app, and earnings wait 30 days.',
     'ask_used': 'That was asked already. Start again.',
+    'paused': 'Withdrawals are paused while something is checked. Your stardust is safe here; try again later.',
+    'phone_new': 'Your phone number was verified recently. Withdrawing opens a month after.',
+    'no_name': 'Claim a username first.',
     'too_many_codes': 'You have several deposit codes open already. Use one of those.',
     'bad_wallet': 'That wallet\'s signature didn\'t check out.',
     'rate_limited': 'Too many at once. Try again in a while.',
@@ -141,6 +158,14 @@ class StardustBridge {
   final List<Map<String, Object?>> _unknown = [];
   int _scanned = -1;
 
+  /// Why the bridge stopped here (an alarm), or null; the logs whose alarm was said, so reading them again after a
+  /// resume doesn't stop it again.
+  String? _stopped;
+  final Set<String> _alarmed = {};
+
+  /// stardust_bridge.json was there and couldn't be read: nothing is done, and nothing written over it.
+  bool _broken = false;
+
   // Not kept: requests already taken, and who asked when in the last hour.
   final Map<String, int> _replays = {};
   final Map<String, List<int>> _byAddress = {}, _byPerson = {};
@@ -160,7 +185,18 @@ class StardustBridge {
     _save();
   }
 
-  /// Reads stardust_bridge.json, once.
+  /// Whether it stopped on an alarm, and why.
+  String? get stopped => _stopped;
+
+  /// Whether stardust_bridge.json couldn't be read, and the bridge is off for it.
+  bool get broken => _broken;
+
+  /// What the chain is read for: a file kept for another chain, token or bridge is read again from the start.
+  String get _scanOf => '${config.chainId}|${config.token}|${config.bridge}';
+
+  /// Reads stardust_bridge.json, once: all of it or nothing. A file that can't be read whole leaves the bridge off
+  /// ([broken]) and the file as it is, for a person to look at: read partway, deposits already credited would be credited
+  /// again and vouchers forgotten (2026-12-08 audit). So does a file whose open vouchers are for another chain.
   void load() {
     if (_loaded) return;
     _loaded = true;
@@ -168,23 +204,44 @@ class StardustBridge {
     if (file == null || !file.existsSync()) return;
     try {
       final j = jsonDecode(file.readAsStringSync()) as Map;
-      (j['wallets'] as Map? ?? const {}).forEach((id, w) => _wallets[id as String] = _Wallet.fromJson(w as Map));
-      (j['frozen'] as Map? ?? const {}).forEach((id, until) => _frozen[id as String] = (until as num).toInt());
+      final wallets = <String, _Wallet>{}, codes = <String, _Code>{}, vouchers = <String, _Voucher>{};
+      final frozen = <String, int>{};
+      (j['wallets'] as Map? ?? const {}).forEach((id, w) => wallets[id as String] = _Wallet.fromJson(w as Map));
+      (j['frozen'] as Map? ?? const {}).forEach((id, until) => frozen[id as String] = (until as num).toInt());
       for (final v in (j['vouchers'] as List? ?? const [])) {
-        final voucher = _Voucher.fromJson(v as Map);
-        _vouchers[voucher.id] = voucher;
-        if (voucher.ask != null) _asks['${voucher.who}|${voucher.ask}'] = voucher.id;
+        final voucher = _Voucher.fromJson(v as Map, chain: config.chainId, bridge: config.bridge);
+        vouchers[voucher.id] = voucher;
       }
-      (j['codes'] as Map? ?? const {}).forEach((code, c) => _codes[code as String] = _Code.fromJson(c as Map));
-      _credited.addAll((j['credited'] as List? ?? const []).cast<String>());
-      _unknown.addAll([for (final u in (j['unknown'] as List? ?? const [])) (u as Map).cast<String, Object?>()]);
-      _scanned = (j['scanned'] as num?)?.toInt() ?? -1;
-    } catch (_) {}
+      (j['codes'] as Map? ?? const {}).forEach((code, c) => codes[code as String] = _Code.fromJson(c as Map));
+      final credited = (j['credited'] as List? ?? const []).cast<String>().toList();
+      final unknown = [for (final u in (j['unknown'] as List? ?? const [])) (u as Map).cast<String, Object?>()];
+      final alarmed = (j['alarmed'] as List? ?? const []).cast<String>().toList();
+      final stopped = j['stopped'] as String?;
+      var scanned = (j['scanned'] as num?)?.toInt() ?? -1;
+      final elsewhere = vouchers.values.where((v) => v.state == 'open' && v.chain != config.chainId).length;
+      if (elsewhere > 0) throw StateError('$elsewhere vouchers still open on another chain');
+      if (j['scanOf'] is String && j['scanOf'] != _scanOf) scanned = -1;
+      _wallets.addAll(wallets);
+      _frozen.addAll(frozen);
+      _vouchers.addAll(vouchers);
+      for (final v in vouchers.values) {
+        if (v.ask != null) _asks['${v.who}|${v.ask}'] = v.id;
+      }
+      _codes.addAll(codes);
+      _credited.addAll(credited);
+      _unknown.addAll(unknown);
+      _alarmed.addAll(alarmed);
+      _stopped = stopped;
+      _scanned = scanned;
+    } catch (e) {
+      _broken = true;
+      stderr.writeln('stardust: stardust_bridge.json could not be read ($e): the bridge is off until it is put right');
+    }
   }
 
   void _save() {
     final file = _file;
-    if (file == null) return;
+    if (file == null || _broken) return;
     try {
       file.parent.createSync(recursive: true);
       final tmp = File('${file.path}.tmp')
@@ -197,6 +254,9 @@ class StardustBridge {
           'credited': _credited.toList(),
           'unknown': _unknown,
           'scanned': _scanned,
+          'scanOf': _scanOf,
+          'alarmed': _alarmed.toList(),
+          'stopped': ?_stopped,
         }));
       tmp.renameSync(file.path);
     } catch (_) {}
@@ -209,10 +269,17 @@ class StardustBridge {
   String? walletOf(String id) => _wallets[id]?.address;
 
   /// [old] moved to new keys as [next] (moves.dart, once settled): what was [old]'s here is [next]'s, and nothing is
-  /// withdrawn for [StardustConfig.moveFreeze], in case the move was not theirs.
+  /// withdrawn for [StardustConfig.moveFreeze], in case the move was not theirs. A wallet [next] linked itself, where
+  /// [old] had none, waits [StardustConfig.walletWait] again from now: else a thief links a wallet to a new key, waits
+  /// the week, then moves a stolen account to it (2026-12-08 audit).
   void moved(String old, String next) {
     final w = _wallets.remove(old);
-    if (w != null) _wallets[next] = w;
+    if (w != null) {
+      _wallets[next] = w;
+    } else {
+      final mine = _wallets[next];
+      if (mine != null) _wallets[next] = _Wallet(address: mine.address, at: _now().millisecondsSinceEpoch);
+    }
     for (final v in _vouchers.values) {
       if (v.who == old) v.who = next;
     }
@@ -244,6 +311,7 @@ class StardustBridge {
 
   /// Why [id] can't withdraw [n] now, as a code of [words]; null where it can. Everything but the Stardust itself.
   String? refusal(String id, int n) {
+    if (_stopped != null || _broken) return 'paused';
     if (n < config.minWithdraw || n > config.maxPerClaim) return 'amount';
     final w = _wallets[id];
     if (w == null) return 'no_wallet';
@@ -253,11 +321,16 @@ class StardustBridge {
     final since = sinceOf(id);
     if (since == null || now.difference(since) < config.minAge) return 'young';
     if (phoneKeyOf(id) == null) return 'no_phone';
+    final verified = phoneSinceOf?.call(id);
+    if (phoneSinceOf != null && (verified == null || now.difference(verified) < config.phoneAge)) return 'phone_new';
     final frozen = _frozen[id];
     if (frozen != null) {
       if (now.millisecondsSinceEpoch < frozen) return 'moved';
       _frozen.remove(id);
     }
+    // One person's limits count what this account, this person (its number now) and this wallet withdrew, so a new
+    // number on the same account, or the same number on a new account, or a wallet passed on, starts nothing over
+    // (2026-12-08 audit: three numbers verified in a day withdrew three days' worth).
     final someone = whoOf(id) ?? id;
     final day = now.subtract(const Duration(days: 1)).millisecondsSinceEpoch;
     final month = now.subtract(const Duration(days: 30)).millisecondsSinceEpoch;
@@ -265,7 +338,7 @@ class StardustBridge {
     for (final v in _vouchers.values) {
       if (v.state == 'returned') continue;
       if (v.at > day) everyone += v.n;
-      if (v.someone != someone) continue;
+      if (v.who != id && v.someone != someone && v.to != w.address) continue;
       if (v.at > day) today += v.n;
       if (v.at > month) thisMonth += v.n;
     }
@@ -296,7 +369,7 @@ class StardustBridge {
     final key = Eip712.hex0x(voucher.id);
     if (!takeFree(id, n, 'To your wallet ${voucher.to}', 'chain')) return (error: 'not_free', voucher: null, again: false);
     final sig = Secp256k1.signDigest(config.signerKey, voucher.digest(config.chainId, config.bridge));
-    final v = _Voucher(id: key, who: id, someone: whoOf(id) ?? id, n: n, to: voucher.to, deadline: voucher.deadline, at: _now().millisecondsSinceEpoch, sig: Eip712.hex0x(sig), ask: ask);
+    final v = _Voucher(id: key, who: id, someone: whoOf(id) ?? id, n: n, to: voucher.to, deadline: voucher.deadline, at: _now().millisecondsSinceEpoch, sig: Eip712.hex0x(sig), ask: ask, chain: config.chainId, bridge: config.bridge);
     _vouchers[key] = v;
     _asks['$id|$ask'] = key;
     _save();
@@ -309,8 +382,8 @@ class StardustBridge {
     'id': v.id,
     'deadline': v.deadline,
     'sig': v.sig,
-    'chain': config.chainId,
-    'bridge': config.bridge,
+    'chain': v.chain,
+    'bridge': v.bridge,
     'n': v.n,
     'state': v.state,
   };
@@ -341,74 +414,149 @@ class StardustBridge {
   /// Reads what the chain made final since the last look: deposits credited, claims noted, and vouchers past their
   /// deadline given back where they were not claimed.
   Future<void> tick() async {
-    if (_ticking) return;
+    if (_ticking || _broken) return;
     _ticking = true;
     try {
+      _resumeIfAsked();
+      // Stopped on an alarm: nothing is read (deposits wait, credited once it resumes) and nothing given back.
+      if (_stopped != null) return;
       final head = await chain.head();
       if (head == null) return;
       final last = head - config.deep;
       if (last < 0) return;
       var from = max(_scanned + 1, config.fromBlock);
-      while (from <= last) {
+      while (from <= last && _stopped == null) {
         final to = min(last, from + config.window - 1);
         final logs = await chain.logs(from, to, [config.token, config.bridge], [sentToAppTopic, claimedTopic, cancelledTopic]);
         if (logs == null) break;
         logs.sort((a, b) => a.block != b.block ? a.block.compareTo(b.block) : a.index.compareTo(b.index));
+        var done = to;
         for (final log in logs) {
-          _take(log);
+          if (!_take(log)) {
+            // An alarm: read no further. Its block is read again once resumed: what was credited in it is not credited
+            // twice ([_credited]), and its alarm is not said twice ([_alarmed]).
+            done = log.block - 1;
+            break;
+          }
         }
-        _scanned = to;
+        _scanned = done;
         _save();
-        from = to + 1;
+        from = done + 1;
       }
-      await _settle(min(last, _scanned));
+      if (_stopped == null) await _settle(min(last, _scanned));
     } finally {
       _ticking = false;
     }
   }
 
-  void _take(ChainLog log) {
-    if (log.removed || log.topics.isEmpty) return;
+  /// A file named `stardust-resume` in the data folder, put there by whoever looks after the relay once the alarm is
+  /// looked into: the bridge goes on, and the file is taken away.
+  void _resumeIfAsked() {
+    final dir = dataDir;
+    if (_stopped == null || dir == null) return;
+    final asked = File('${dir.path}/stardust-resume');
+    if (!asked.existsSync()) return;
+    try {
+      asked.deleteSync();
+    } catch (_) {
+      return;
+    }
+    stderr.writeln('stardust: resumed by stardust-resume (it had stopped: $_stopped)');
+    _stopped = null;
+    _save();
+  }
+
+  /// Stops the bridge here on an alarm (see [stopped]): said once for each log ([key]), and the contract paused where
+  /// this relay holds the guardian's key.
+  void _stop(String key, String words) {
+    if (!_alarmed.add(key)) return;
+    _stopped = words;
+    _save();
+    alarm?.call(words);
+    final g = guardian;
+    if (g != null) {
+      unawaited(
+        g.pause().then((tx) {
+          alarm?.call(
+            tx == null ? 'The bridge could not be paused with the guardian key: pause it by hand.' : 'The bridge was paused with the guardian key (tx $tx).',
+          );
+        }),
+      );
+    }
+  }
+
+  /// Takes one log in: false where it sounded an alarm and nothing after it is to be read.
+  bool _take(ChainLog log) {
+    if (log.removed || log.topics.isEmpty) return true;
     final address = log.address.toLowerCase(), topic = log.topics.first.toLowerCase();
     if (address == config.token && topic == sentToAppTopic && log.topics.length == 3) {
       final key = log.key;
-      if (_credited.contains(key)) return;
-      final amount = BigInt.tryParse(log.data.startsWith('0x') ? log.data.substring(2) : log.data, radix: 16);
-      if (amount == null || amount <= BigInt.zero) return;
+      if (_credited.contains(key)) return true;
+      final amount = _word(log.data);
+      if (amount == null || amount <= BigInt.zero) return true;
       _credited.add(key);
       final code = log.topics[2].toLowerCase();
       final c = _codes[code];
-      final n = (amount ~/ unit).toInt();
-      if (c == null || n <= 0 || amount % unit != BigInt.zero) {
+      final n = amount ~/ unit;
+      // More than the token's whole supply can't be one deposit: an RPC saying so is wrong, and it is set aside.
+      if (c == null || n <= BigInt.zero || n > maxSupply || amount % unit != BigInt.zero) {
         _unknown.add({'key': key, 'code': code, 'from': _addressOfTopic(log.topics[1]), 'amount': amount.toString(), 'block': log.block});
-        return;
+        _save();
+        return true;
       }
-      creditFree(c.id, n, 'From your wallet', 'chain');
+      // Kept as credited before it is credited: a crash between the two loses a credit (support finds it by its
+      // transaction), never gives it twice.
+      _save();
+      creditFree(c.id, n.toInt(), 'From your wallet', 'chain');
     } else if (address == config.bridge && topic == claimedTopic && log.topics.length == 3) {
       final id = log.topics[1].toLowerCase();
       final v = _vouchers[id];
+      if (_alarmed.contains(log.key)) {
+        if (v != null) v.state = 'claimed';
+        return true;
+      }
       if (v == null) {
-        alarm?.call('A Stardust voucher this relay never signed was claimed: $id (tx ${log.tx}). Pause the bridge.');
-        return;
+        _stop(log.key, 'A Stardust voucher this relay never signed was claimed: $id (tx ${log.tx}). The bridge stopped here; pause the contract.');
+        return false;
+      }
+      final to = _addressOfTopic(log.topics[2]), amount = _word(log.data);
+      if (to != v.to.toLowerCase() || amount != BigInt.from(v.n) * unit) {
+        _stop(
+          log.key,
+          'A Stardust voucher was claimed for another wallet or amount than this relay signed: $id (tx ${log.tx}). The bridge stopped here; pause the contract.',
+        );
+        return false;
       }
       if (v.state == 'returned') {
-        alarm?.call('A Stardust voucher given back was claimed after all: $id (tx ${log.tx}). Pause the bridge.');
+        v.state = 'claimed';
+        _stop(log.key, 'A Stardust voucher given back was claimed after all: $id (tx ${log.tx}). The bridge stopped here; pause the contract.');
+        return false;
       }
       v.state = 'claimed';
     } else if (address == config.bridge && topic == cancelledTopic && log.topics.length == 2) {
       // Cancelled on the chain (the bridge's owner or signer): it can never be claimed now, so it is given back at once.
       final v = _vouchers[log.topics[1].toLowerCase()];
-      if (v == null || v.state != 'open') return;
+      if (v == null || v.state != 'open') return true;
       v.state = 'returned';
+      _save();
       creditFree(v.who, v.n, 'A withdrawal cancelled', 'chain');
     }
+    return true;
+  }
+
+  /// A log's data as one 32-byte number, or null where it is anything else.
+  static BigInt? _word(String data) {
+    final hex = data.startsWith('0x') ? data.substring(2) : data;
+    if (hex.length != 64) return null;
+    return BigInt.tryParse(hex, radix: 16);
   }
 
   static String _addressOfTopic(String topic) => '0x${topic.toLowerCase().substring(topic.length - 40)}';
 
-  /// Vouchers still open whose deadline is before the time of the final block [last]: claimed, or given back.
+  /// Vouchers still open whose deadline is before the time of the final block [last]: claimed, or given back. Each is
+  /// asked of the bridge it was signed for (a relay moved to a new bridge still settles the old one's).
   Future<void> _settle(int last) async {
-    final open = _vouchers.values.where((v) => v.state == 'open' && v.deadline * 1000 < _now().millisecondsSinceEpoch).toList();
+    final open = _vouchers.values.where((v) => v.state == 'open' && v.chain == config.chainId && v.deadline * 1000 < _now().millisecondsSinceEpoch).toList();
     if (open.isEmpty || last < 0) return;
     final time = await chain.blockTime(last);
     if (time == null) return;
@@ -416,23 +564,28 @@ class StardustBridge {
       // A claim is refused by the contract once a block's time is past the deadline; at the final block [last], whose
       // time is past it, the bridge's answer is final too.
       if (time <= v.deadline) continue;
-      final used = await chain.isUsed(config.bridge, Eip712.unhex(v.id), last);
-      if (used == null) continue;
-      if (used) {
+      final status = await chain.statusOf(v.bridge, Eip712.unhex(v.id), last);
+      if (status == null) continue;
+      if (status == claimedStatus) {
         v.state = 'claimed';
-      } else {
+        _save();
+      } else if (status == openStatus || status == cancelledStatus) {
         v.state = 'returned';
-        creditFree(v.who, v.n, 'A withdrawal not claimed in time', 'chain');
+        _save();
+        creditFree(v.who, v.n, status == cancelledStatus ? 'A withdrawal cancelled' : 'A withdrawal not claimed in time', 'chain');
       }
-      _save();
     }
   }
+
+  /// What the bridge's `statusOf(id)` says (StardustBridge.sol): never claimed nor cancelled, claimed, cancelled.
+  static const openStatus = 0, claimedStatus = 1, cancelledStatus = 2;
 
   // --- the routes ---------------------------------------------------------------------------------------------
 
   /// What `GET /stardust` says.
   Map<String, Object?> info() => {
-    'on': true,
+    'on': !_broken,
+    if (_stopped != null || _broken) 'paused': true,
     'chain': config.chainId,
     'token': config.token,
     'bridge': config.bridge,
@@ -483,6 +636,7 @@ class StardustBridge {
     }
 
     if (segments.length == 1 && r.method == 'GET') return answer(HttpStatus.ok, info());
+    if (_broken) return unread(HttpStatus.serviceUnavailable, 'off');
     if (segments.length != 2 || !const {'wallet', 'withdraw', 'code', 'list'}.contains(segments[1])) return unread(HttpStatus.notFound, 'bad_request');
     if (r.method != 'POST') return unread(HttpStatus.methodNotAllowed, 'method');
     if (r.contentLength > most) return unread(HttpStatus.requestEntityTooLarge, 'too_large');
@@ -519,7 +673,7 @@ class StardustBridge {
     final signed = utf8.encode(signedWords(r.uri.path, time, hexOf(sha256(bytes))));
     final said = hexOf(sha256([...key, ...signed]));
     _replays.removeWhere((_, at) => (now - at).abs() > skew.inMilliseconds * 2);
-    if (_replays.containsKey(said) || _replays.length >= 20000) return refuse(HttpStatus.unauthorized, 'bad_signature');
+    if (_replays.containsKey(said)) return refuse(HttpStatus.unauthorized, 'bad_signature');
     bool good;
     try {
       good = P256.verify(key, signed, sig);
@@ -527,15 +681,23 @@ class StardustBridge {
       good = false;
     }
     if (!good) return refuse(HttpStatus.unauthorized, 'bad_signature');
-    _replays[said] = time;
     final asker = FilesRoster.idOf(key);
+    // One person's limit before the asking is kept as taken, and the oldest taken let go past 20,000 rather than
+    // everyone refused (2026-12-08 audit: fresh keys could fill the list and shut the bridge for all).
     if (!_room(_byPerson, asker, perPersonAnHour, now)) return refuse(HttpStatus.tooManyRequests, 'rate_limited');
+    while (_replays.length >= 20000) {
+      _replays.remove(_replays.keys.first);
+    }
+    _replays[said] = time;
     final Map<String, dynamic> j;
     try {
       j = (jsonDecode(utf8.decode(bytes)) as Map).cast<String, dynamic>();
     } catch (_) {
       return refuse(HttpStatus.badRequest, 'bad_request');
     }
+    // Linking a wallet and asking for a deposit code are for someone with a username (2026-12-08 audit: any fresh key
+    // could grow the kept file without end).
+    if ((segments[1] == 'wallet' || segments[1] == 'code') && sinceOf(asker) == null) return refuse(HttpStatus.forbidden, 'no_name');
     switch (segments[1]) {
       case 'wallet':
         final address = j['address'], at = j['at'], wsig = j['sig'];
@@ -560,6 +722,7 @@ class StardustBridge {
           return refuse(switch (error) {
             'amount' => HttpStatus.badRequest,
             'day_limit' || 'month_limit' || 'all_today' => HttpStatus.tooManyRequests,
+            'paused' => HttpStatus.serviceUnavailable,
             _ => HttpStatus.conflict,
           }, error);
         }
@@ -615,6 +778,7 @@ class StardustConfig {
     this.monthLimit = 50000,
     this.dailyCap = 500000,
     this.minAge = const Duration(days: 30),
+    this.phoneAge = const Duration(days: 30),
     this.walletWait = const Duration(days: 7),
     this.moveFreeze = const Duration(hours: 72),
     this.voucherLife = const Duration(hours: 24),
@@ -640,9 +804,9 @@ class StardustConfig {
   /// (the contract's dailyMintCap).
   final int minWithdraw, maxPerClaim, dayLimit, monthLimit, dailyCap;
 
-  /// How old an account must be, how long a new wallet waits, how long withdrawing stops after a move to new keys, and
-  /// how long a voucher may be claimed.
-  final Duration minAge, walletWait, moveFreeze, voucherLife;
+  /// How old an account must be, how long ago its number was verified, how long a new wallet waits, how long
+  /// withdrawing stops after a move to new keys, and how long a voucher may be claimed.
+  final Duration minAge, phoneAge, walletWait, moveFreeze, voucherLife;
 
   /// How many blocks must stand on one before it is read, where reading starts (the block the contracts were deployed
   /// in), and how many blocks one asking reads. Monad's RPCs refuse a log query of more than 100 blocks ("block range
@@ -690,6 +854,7 @@ class StardustConfig {
       monthLimit: number('GHOST_STARDUST_MONTH_LIMIT', 50000),
       dailyCap: number('GHOST_STARDUST_DAILY_CAP', 500000),
       minAge: Duration(days: number('GHOST_STARDUST_MIN_AGE_DAYS', 30)),
+      phoneAge: Duration(days: number('GHOST_STARDUST_PHONE_AGE_DAYS', 30)),
       walletWait: Duration(days: number('GHOST_STARDUST_WALLET_WAIT_DAYS', 7)),
       moveFreeze: Duration(hours: number('GHOST_STARDUST_MOVE_FREEZE_HOURS', 72)),
       voucherLife: Duration(hours: number('GHOST_STARDUST_VOUCHER_HOURS', 24)),
@@ -713,8 +878,9 @@ abstract class StardustChain {
   /// A block's time (seconds), or null.
   Future<int?> blockTime(int block);
 
-  /// What the bridge at [bridge] says of `isUsed(id)` at [block], or null where it couldn't be read.
-  Future<bool?> isUsed(String bridge, List<int> id, int block);
+  /// What the bridge at [bridge] says of `statusOf(id)` at [block] ([StardustBridge.openStatus], claimed or
+  /// cancelled), or null where it couldn't be read.
+  Future<int?> statusOf(String bridge, List<int> id, int block);
 }
 
 /// A log as eth_getLogs gives it.
@@ -744,15 +910,17 @@ class ChainLog {
   );
 }
 
-/// The chain over JSON-RPC, asking every address in [urls]: a log is taken only where all of them say it, the head is
-/// the lowest any says, and `isUsed` only where all agree. One lying or broken RPC can delay, never credit.
+/// The chain over JSON-RPC, asking every address in [urls]: logs only where all of them say the same ones (where they
+/// differ, the blocks are read again later: an RPC behind the others must not make a deposit, a cancel or an alarm be
+/// read past, 2026-12-08 audit), the head the lowest any says, and `statusOf` only where all agree. One lying or broken
+/// RPC can delay, never credit.
 class RpcChain implements StardustChain {
   RpcChain(this.urls, {Future<Object?> Function(String url, Map<String, Object?> body)? post}) : _post = post ?? _defaultPost;
   final List<String> urls;
   final Future<Object?> Function(String url, Map<String, Object?> body) _post;
   int _n = 0;
 
-  static final String isUsedSelector = Eip712.hex0x(keccak256(utf8.encode('isUsed(bytes32)')).sublist(0, 4));
+  static final String statusOfSelector = Eip712.hex0x(keccak256(utf8.encode('statusOf(bytes32)')).sublist(0, 4));
 
   static Future<Object?> _defaultPost(String url, Map<String, Object?> body) async {
     final http = HttpClient()..connectionTimeout = const Duration(seconds: 10);
@@ -804,8 +972,12 @@ class RpcChain implements StardustChain {
     if (all == null) return null;
     try {
       final each = [for (final list in all) [for (final l in list as List) ChainLog.fromJson(l as Map)]];
-      final agreed = each.skip(1).fold<Set<String>>({for (final l in each.first) l.whole}, (keep, list) => keep.intersection({for (final l in list) l.whole}));
-      return [for (final l in each.first) if (agreed.contains(l.whole)) l];
+      final first = {for (final l in each.first) l.whole};
+      for (final list in each.skip(1)) {
+        final these = {for (final l in list) l.whole};
+        if (these.length != first.length || !these.containsAll(first)) return null;
+      }
+      return each.first;
     } catch (_) {
       return null;
     }
@@ -824,15 +996,16 @@ class RpcChain implements StardustChain {
   }
 
   @override
-  Future<bool?> isUsed(String bridge, List<int> id, int block) async {
+  Future<int?> statusOf(String bridge, List<int> id, int block) async {
     final all = await _all('eth_call', [
-      {'to': bridge, 'data': '$isUsedSelector${Eip712.hex0x(id).substring(2)}'},
+      {'to': bridge, 'data': '$statusOfSelector${Eip712.hex0x(id).substring(2)}'},
       _hex(block),
     ]);
     if (all == null) return null;
     try {
-      final said = {for (final r in all) BigInt.parse((r as String).substring(2), radix: 16) != BigInt.zero};
-      return said.length == 1 ? said.single : null;
+      final said = {for (final r in all) BigInt.parse((r as String).substring(2), radix: 16)};
+      if (said.length != 1 || said.single > BigInt.two) return null;
+      return said.single.toInt();
     } catch (_) {
       return null;
     }
@@ -856,16 +1029,21 @@ class _Code {
 }
 
 /// A voucher signed here: [id] its id (0x, 64 hex), [who] the account it was taken from, [someone] who they are beyond
-/// their key (for the limits), [n] whole Stardust, [state] open, claimed or returned.
+/// their key (for the limits), [n] whole Stardust, [state] open, claimed or returned, and the [chain] and [bridge] it
+/// was signed for.
 class _Voucher {
-  _Voucher({required this.id, required this.who, required this.someone, required this.n, required this.to, required this.deadline, required this.at, required this.sig, this.ask, this.state = 'open'});
-  final String id, someone, to, sig;
+  _Voucher({required this.id, required this.who, required this.someone, required this.n, required this.to, required this.deadline, required this.at, required this.sig, required this.chain, required this.bridge, this.ask, this.state = 'open'});
+  final String id, someone, to, sig, bridge;
   String who, state;
   final String? ask;
-  final int n, deadline, at;
+  final int n, deadline, at, chain;
 
-  Map<String, Object?> toJson() => {'id': id, 'who': who, 'someone': someone, 'n': n, 'to': to, 'deadline': deadline, 'at': at, 'sig': sig, 'ask': ?ask, 'state': state};
-  factory _Voucher.fromJson(Map j) => _Voucher(
+  Map<String, Object?> toJson() => {'id': id, 'who': who, 'someone': someone, 'n': n, 'to': to, 'deadline': deadline, 'at': at, 'sig': sig, 'ask': ?ask, 'state': state, 'chain': chain, 'bridge': bridge};
+
+  /// One kept before vouchers said their chain and bridge was signed for those the relay had then ([chain], [bridge]).
+  factory _Voucher.fromJson(Map j, {required int chain, required String bridge}) => _Voucher(
+    chain: (j['chain'] as num?)?.toInt() ?? chain,
+    bridge: (j['bridge'] as String?) ?? bridge,
     id: j['id'] as String,
     who: j['who'] as String,
     someone: j['someone'] as String,

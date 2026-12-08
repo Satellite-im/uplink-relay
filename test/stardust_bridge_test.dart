@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:ghost_relay/eip712.dart';
+import 'package:ghost_relay/eth_tx.dart';
 import 'package:ghost_relay/files_roster.dart';
 import 'package:ghost_relay/handles.dart';
 import 'package:ghost_relay/keccak.dart';
@@ -17,7 +18,8 @@ import 'package:test/test.dart';
 class FakeChain implements StardustChain {
   int? headNow = 0;
   final List<ChainLog> all = [];
-  final Map<String, bool> used = {};
+  final Map<String, int> status = {};
+  final List<String> askedBridges = [];
   int Function(int block) timeOf = (b) => 0;
 
   @override
@@ -33,7 +35,10 @@ class FakeChain implements StardustChain {
   Future<int?> blockTime(int block) async => timeOf(block);
 
   @override
-  Future<bool?> isUsed(String bridge, List<int> id, int block) async => used[Eip712.hex0x(id)];
+  Future<int?> statusOf(String bridge, List<int> id, int block) async {
+    askedBridges.add(bridge);
+    return status[Eip712.hex0x(id)];
+  }
 }
 
 /// Someone's hub key, signing as the app does.
@@ -197,6 +202,41 @@ void main() {
       expect(bridge.withdraw(maya, 9000, ask()).error, isNull);
     });
 
+    test('a new number on the same account starts no limit over', () {
+      ready();
+      handles.creditFree(maya, 30000, 'From the chain', 'chain');
+      expect(bridge.withdraw(maya, 10000, ask()).error, isNull);
+      phones[maya] = 'p2';
+      expect(bridge.withdraw(maya, 1000, ask()).error, 'day_limit', reason: 'the account withdrew today, whatever its number now');
+    });
+
+    test('a number verified less than a month ago doesn\'t withdraw', () {
+      final verified = <String, DateTime>{};
+      final aged = StardustBridge(
+        config: StardustConfig(chainId: 10143, rpc: const ['http://127.0.0.1:1'], token: token, bridge: bridgeAt, signerKey: signerKey),
+        chain: chain,
+        soulsOf: handles.soulsOf,
+        freeOf: (id) => buckets.freeOf(id, handles.soulsOf(id)),
+        takeFree: handles.takeFree,
+        creditFree: handles.creditFree,
+        phoneKeyOf: (id) => phones[id],
+        whoOf: (id) => phones[id] == null ? null : 'phone|${phones[id]}',
+        sinceOf: (id) => since[id],
+        phoneSinceOf: (id) => verified[id],
+        now: () => clock,
+      );
+      final at = clock.millisecondsSinceEpoch;
+      expect(aged.link(maya, wallet, at, Eip712.unhex(linkSig(maya, at))), isNull);
+      since[maya] = clock;
+      clock = clock.add(const Duration(days: 30));
+      phones[maya] = 'p1';
+      verified[maya] = clock.subtract(const Duration(days: 2));
+      handles.creditFree(maya, 5000, 'From the chain', 'chain');
+      expect(aged.withdraw(maya, 1000, ask()).error, 'phone_new');
+      clock = clock.add(const Duration(days: 28));
+      expect(aged.withdraw(maya, 1000, ask()).error, isNull);
+    });
+
     test('everyone\'s day is capped as the contract caps it', () {
       ready();
       handles.creditFree(maya, 30000, 'From the chain', 'chain');
@@ -229,6 +269,28 @@ void main() {
       expect(bridge.withdraw(kevin, 1000, ask()).error, 'moved');
       clock = clock.add(const Duration(hours: 73));
       expect(bridge.withdraw(kevin, 1000, ask()).error, isNull);
+
+      // A thief's new key linked its own wallet a week ago, then took an account with none: its wallet waits again.
+      final thief = 'c' * 32, victim = 'd' * 32;
+      final thiefKey = keccak256(utf8.encode('thief wallet'));
+      final thiefWallet = Secp256k1.addressOfScalar(thiefKey);
+      final t0 = clock.millisecondsSinceEpoch;
+      expect(
+        bridge.link(
+          thief,
+          thiefWallet,
+          t0,
+          Secp256k1.sign(thiefKey, utf8.encode(StardustBridge.linkWords(thiefWallet, thief, t0)), keccak256(utf8.encode('t'))),
+        ),
+        isNull,
+      );
+      clock = clock.add(const Duration(days: 8));
+      bridge.moved(victim, thief);
+      since[thief] = DateTime.utc(2026, 1, 1);
+      phones[thief] = 'p9';
+      handles.creditFree(thief, 5000, 'From the chain', 'chain');
+      clock = clock.add(const Duration(hours: 73));
+      expect(bridge.withdraw(thief, 1000, ask()).error, 'wallet_new');
 
       final blocked = StardustBridge(
         config: StardustConfig(chainId: 10143, rpc: const ['http://127.0.0.1:1'], token: token, bridge: bridgeAt, signerKey: signerKey, blocked: {wallet}),
@@ -303,8 +365,8 @@ void main() {
       final b = bridge.withdraw(maya, 2000, ask()).voucher!;
       expect(handles.soulsOf(maya), 17000);
       chain.headNow = 100;
-      chain.used[a['id'] as String] = false;
-      chain.used[b['id'] as String] = true;
+      chain.status[a['id'] as String] = StardustBridge.openStatus;
+      chain.status[b['id'] as String] = StardustBridge.claimedStatus;
       final deadline = a['deadline'] as int;
       chain.timeOf = (block) => deadline;
       clock = clock.add(const Duration(hours: 25));
@@ -318,6 +380,50 @@ void main() {
       expect(states[b['id']], 'claimed');
       await bridge.tick();
       expect(handles.soulsOf(maya), 18000, reason: 'given back once');
+      expect(chain.askedBridges.toSet(), {bridgeAt});
+    });
+
+    test('a voucher of a bridge the relay has since moved from is settled with that bridge, and cancelled is given back', () async {
+      ready();
+      final a = bridge.withdraw(maya, 1000, ask()).voucher!;
+      bridge.stop();
+      const next = '0x00000000000000000000000000000000000000cc';
+      final moved = StardustBridge(
+        config: StardustConfig(chainId: 10143, rpc: const ['http://127.0.0.1:1'], token: token, bridge: next, signerKey: signerKey),
+        chain: chain,
+        dataDir: dir,
+        soulsOf: handles.soulsOf,
+        freeOf: (id) => buckets.freeOf(id, handles.soulsOf(id)),
+        takeFree: handles.takeFree,
+        creditFree: handles.creditFree,
+        phoneKeyOf: (id) => phones[id],
+        whoOf: (id) => null,
+        sinceOf: (id) => since[id],
+        now: () => clock,
+      )..load();
+      expect(moved.vouchersOf(maya).single['bridge'], bridgeAt);
+      chain.headNow = 100;
+      chain.status[a['id'] as String] = StardustBridge.cancelledStatus;
+      chain.timeOf = (block) => (a['deadline'] as int) + 1;
+      clock = clock.add(const Duration(hours: 25));
+      await moved.tick();
+      expect(chain.askedBridges, [bridgeAt]);
+      expect(handles.soulsOf(maya), 20000);
+    });
+
+    test('a file that can\'t be read leaves the bridge off and the file as it was', () async {
+      ready();
+      bridge.withdraw(maya, 1000, ask());
+      bridge.stop();
+      final file = File('${dir.path}/stardust_bridge.json');
+      final kept = file.readAsStringSync().replaceFirst('"credited":[', '"credited":[7,');
+      file.writeAsStringSync(kept);
+      final broken = open();
+      expect(broken.broken, isTrue);
+      expect(broken.withdraw(maya, 1000, ask()).error, 'paused');
+      await broken.tick();
+      broken.stop();
+      expect(file.readAsStringSync(), kept);
     });
 
     test('a voucher cancelled on the chain is given back once that is final', () async {
@@ -337,16 +443,82 @@ void main() {
       expect(handles.soulsOf(maya), 20000);
     });
 
-    test('a claim this relay never signed sounds the alarm; one it signed is noted', () async {
+    ChainLog claimed(String id, int block, {String? to, int n = 1000}) => ChainLog(
+      tx: '0x0$block',
+      index: 0,
+      block: block,
+      address: bridgeAt,
+      topics: [StardustBridge.claimedTopic, id, word(BigInt.parse((to ?? wallet).substring(2), radix: 16))],
+      data: word(BigInt.from(n) * unit),
+    );
+
+    test('a claim this relay never signed sounds the alarm and stops it here, until it is resumed', () async {
       ready();
       final a = bridge.withdraw(maya, 1000, ask()).voucher!;
-      ChainLog claimed(String id, int block) => ChainLog(tx: '0x0$block', index: 0, block: block, address: bridgeAt, topics: [StardustBridge.claimedTopic, id, word(BigInt.one)], data: word(BigInt.from(1000) * unit));
+      final code = bridge.code(maya)!['code'] as String;
       chain.all.add(claimed(a['id'] as String, 5));
       chain.all.add(claimed('0x${'cd' * 32}', 6));
+      chain.all.add(deposit(code, BigInt.from(300) * unit, 7));
       chain.headNow = 20;
       await bridge.tick();
       expect(bridge.vouchersOf(maya).single['state'], 'claimed');
       expect(alarms.single, contains('never signed'));
+      expect(bridge.stopped, contains('never signed'));
+      expect(handles.soulsOf(maya), 19000, reason: 'nothing after the alarm is read: the deposit waits');
+      expect(bridge.withdraw(maya, 1000, ask()).error, 'paused');
+      await bridge.tick();
+      expect(alarms, hasLength(1));
+      // Kept stopped across a restart.
+      expect(open().stopped, isNotNull);
+
+      File('${dir.path}/stardust-resume').writeAsStringSync('');
+      await bridge.tick();
+      expect(bridge.stopped, isNull);
+      expect(File('${dir.path}/stardust-resume').existsSync(), isFalse);
+      expect(alarms, hasLength(1), reason: 'the same claim read again says nothing again');
+      expect(handles.soulsOf(maya), 19300, reason: 'the deposit after it is credited once it goes on');
+      expect(bridge.withdraw(maya, 1000, ask()).error, isNull);
+    });
+
+    test('a claim of a voucher signed here, for another wallet or amount, sounds the alarm', () async {
+      ready();
+      final a = bridge.withdraw(maya, 1000, ask()).voucher!;
+      final b = bridge.withdraw(maya, 2000, ask()).voucher!;
+      chain.all.add(claimed(a['id'] as String, 5, to: '0x${'ab' * 20}'));
+      chain.headNow = 20;
+      await bridge.tick();
+      expect(alarms.single, contains('another wallet or amount'));
+      chain.all.clear();
+      File('${dir.path}/stardust-resume').writeAsStringSync('');
+      chain.all.add(claimed(b['id'] as String, 9, n: 50000));
+      chain.headNow = 30;
+      await bridge.tick();
+      expect(alarms, hasLength(2));
+      expect(alarms.last, contains('another wallet or amount'));
+    });
+
+    test('an alarm pauses the contract where the relay holds the guardian key', () async {
+      final paused = <String>[];
+      final guarded = StardustBridge(
+        config: StardustConfig(chainId: 10143, rpc: const ['http://127.0.0.1:1'], token: token, bridge: bridgeAt, signerKey: signerKey),
+        chain: chain,
+        soulsOf: handles.soulsOf,
+        freeOf: (id) => buckets.freeOf(id, handles.soulsOf(id)),
+        takeFree: handles.takeFree,
+        creditFree: handles.creditFree,
+        phoneKeyOf: (id) => phones[id],
+        whoOf: (id) => null,
+        sinceOf: (id) => since[id],
+        alarm: alarms.add,
+        guardian: _Pause(paused),
+        now: () => clock,
+      );
+      chain.all.add(claimed('0x${'cd' * 32}', 6));
+      chain.headNow = 20;
+      await guarded.tick();
+      await Future<void>.delayed(Duration.zero);
+      expect(paused, ['pause']);
+      expect(alarms.last, contains('paused with the guardian key (tx 0xfeed)'));
     });
 
     test('over HTTP: the rules for anyone, a code and the list for the signed', () async {
@@ -369,6 +541,9 @@ void main() {
 
         final me = _Key(1);
         clock = DateTime.now();
+        final (s0, no) = await post('/stardust/code', {}, me);
+        expect((s0, no['error']), (403, 'no_name'), reason: 'a code is for someone with a username');
+        since[me.id] = clock;
         final (s1, c) = await post('/stardust/code', {}, me);
         expect((s1, c['ok']), (200, true));
         expect(c['code'], matches(RegExp(r'^0x[0-9a-f]{64}$')));
@@ -385,25 +560,34 @@ void main() {
   });
 
   group('RpcChain', () {
-    test('takes only what every RPC says: logs in common, the lowest head, isUsed where they agree', () async {
+    test('takes only what every RPC says: the same logs or none, the lowest head, statusOf where they agree', () async {
       Map<String, Object?> log(String tx) => {'transactionHash': tx, 'logIndex': '0x0', 'blockNumber': '0x5', 'address': token, 'topics': [StardustBridge.sentToAppTopic], 'data': '0x01'};
       final said = <String, Map<String, Object?>>{
         'a': {'eth_blockNumber': '0x10', 'eth_getLogs': [log('0x01'), log('0x02')], 'eth_call': '0x${'0' * 63}1', 'eth_getBlockByNumber': {'timestamp': '0x64'}},
         'b': {'eth_blockNumber': '0x0f', 'eth_getLogs': [log('0x02'), log('0x03')], 'eth_call': '0x${'0' * 64}', 'eth_getBlockByNumber': {'timestamp': '0x64'}},
+        'c': {'eth_blockNumber': '0x0f', 'eth_getLogs': [log('0x02'), log('0x01')], 'eth_call': '0x${'0' * 63}2', 'eth_getBlockByNumber': {'timestamp': '0x64'}},
       };
       final chain = RpcChain(['a', 'b'], post: (url, body) async => said[url]![body['method']]);
       expect(await chain.head(), 15);
-      expect([for (final l in (await chain.logs(0, 9, [token], [StardustBridge.sentToAppTopic]))!) l.tx], ['0x02']);
-      expect(await chain.isUsed(bridgeAt, List.filled(32, 0), 5), isNull);
+      expect(await chain.logs(0, 9, [token], [StardustBridge.sentToAppTopic]), isNull, reason: 'they differ: read again later, not read past');
+      final ac = RpcChain(['a', 'c'], post: (url, body) async => said[url]![body['method']]);
+      expect([for (final l in (await ac.logs(0, 9, [token], [StardustBridge.sentToAppTopic]))!) l.tx], ['0x01', '0x02']);
+      expect(await chain.statusOf(bridgeAt, List.filled(32, 0), 5), isNull);
       expect(await chain.blockTime(5), 100);
-      final one = RpcChain(['a'], post: (url, body) async => said[url]![body['method']]);
-      expect(await one.isUsed(bridgeAt, List.filled(32, 0), 5), isTrue);
+      expect(
+        await RpcChain(['a'], post: (url, body) async => said[url]![body['method']]).statusOf(bridgeAt, List.filled(32, 0), 5),
+        StardustBridge.claimedStatus,
+      );
+      expect(
+        await RpcChain(['c'], post: (url, body) async => said[url]![body['method']]).statusOf(bridgeAt, List.filled(32, 0), 5),
+        StardustBridge.cancelledStatus,
+      );
       final broken = RpcChain(['a', 'b'], post: (url, body) async => url == 'b' ? null : said[url]![body['method']]);
       expect(await broken.logs(0, 9, [token], [StardustBridge.sentToAppTopic]), isNull);
     });
 
-    test('isUsed asks the bridge by its selector', () {
-      expect(RpcChain.isUsedSelector, '0x${hexOf(keccak256(utf8.encode('isUsed(bytes32)')).sublist(0, 4))}');
+    test('statusOf asks the bridge by its selector', () {
+      expect(RpcChain.statusOfSelector, '0x${hexOf(keccak256(utf8.encode('statusOf(bytes32)')).sublist(0, 4))}');
     });
   });
 
@@ -446,6 +630,17 @@ void main() {
       expect(spans, hasLength(5));
     });
   });
+}
+
+/// A guardian that notes each pause.
+class _Pause implements StardustPause {
+  _Pause(this.paused);
+  final List<String> paused;
+  @override
+  Future<String?> pause() async {
+    paused.add('pause');
+    return '0xfeed';
+  }
 }
 
 /// A chain that notes each block span asked for.

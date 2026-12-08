@@ -114,6 +114,63 @@ void main() {
     expect(buckets.freeOf(maya, 200), 200);
   });
 
+  test('taking back never takes what is bound: bound sent in doesn\'t stand in for what was spent', () async {
+    await open(welcome: 0);
+    await named(maya, 'maya');
+    handles.earn(maya, 200, 'Running a relay', hold: const Duration(days: 30), ref: 'relay:r1:2026-12-07');
+    expect(handles.spendSouls(maya, 200, 'VPN: 2 GB'), 0);
+    handles.giveBounty(maya, 1000, 'A bug found');
+    expect(handles.clawback(maya, 'relay:r1', 'Fake'), 0);
+    expect((handles.soulsOf(maya), buckets.boundOf(maya), buckets.debtOf(maya)), (1000, 1000, 200));
+  });
+
+  test('earnings that paid a debt are owed again when they are taken back', () async {
+    await open(welcome: 0);
+    await named(maya, 'maya');
+    handles.earn(maya, 600, 'Running a relay', hold: const Duration(days: 30), ref: 'relay:r1:2026-12-07');
+    expect(handles.buy(maya, 'ne:aurora').error, isNull);
+    expect(handles.clawback(maya, 'relay:r1', 'Fake'), 100);
+    expect(buckets.debtOf(maya), 500);
+    // A second fake relay's day pays the debt...
+    handles.earn(maya, 500, 'Running a relay', hold: const Duration(days: 30), ref: 'relay:r2:2026-12-08');
+    expect((handles.soulsOf(maya), buckets.debtOf(maya)), (0, 0));
+    // ...and taken back, the debt is owed again.
+    handles.clawback(maya, 'relay:r2', 'Fake');
+    expect(buckets.debtOf(maya), 500);
+  });
+
+  test('a gift taken back after it was sent on is owed', () async {
+    await open(welcome: 0);
+    await named(maya, 'maya');
+    await named(kevin, 'kevin');
+    handles.giveBound(maya, 100, 'Welcome: you were invited');
+    expect(handles.sendSouls(maya, kevin, 100, fresh()).error, isNull);
+    expect(handles.takeBack(maya, 100, 'Not a person'), 0);
+    expect(buckets.debtOf(maya), 100);
+  });
+
+  test('every change to someone\'s Stardust is written at once, with the buckets on', () async {
+    await open(welcome: 0);
+    await named(maya, 'maya');
+    handles.giveBounty(maya, 500, 'A bug found');
+    expect(handles.buy(maya, 'np:brackets').error, isNull);
+    // Read back now, as after a crash: the total and the bound agree.
+    final again = Handles(dataDir: dir, now: () => clock)..load();
+    expect(again.soulsOf(maya), handles.soulsOf(maya));
+  });
+
+  test('a stardust.json that can\'t be read binds everything again', () async {
+    await open(welcome: 0);
+    await named(maya, 'maya');
+    handles.creditFree(maya, 800, 'From the chain', 'chain');
+    handles.giveBounty(maya, 200, 'A bug found');
+    handles.save();
+    File('${dir.path}/stardust.json').writeAsStringSync('{"seeded":true,"bound":{"${'a' * 32}":"x"}}');
+    await open(welcome: 0);
+    expect(buckets.freeOf(maya, handles.soulsOf(maya)), 0);
+    expect(buckets.boundOf(maya), 1000);
+  });
+
   test('a debt blocks sending what would pay it', () async {
     await open(welcome: 0);
     await named(maya, 'maya');
