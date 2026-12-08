@@ -5,8 +5,8 @@
 #
 #   SUBNET=3 EXIT_IP=203.0.113.9 PORT=51820 bash vpn-setup.sh
 #
-# EXIT_IP must already be on one of the server's interfaces (Vultr: an additional IPv4, added to netplan), and must not
-# be the address the relay answers on: abuse reports and blocklists for what devices do then name that address alone.
+# EXIT_IP is the server's second address (Vultr: an additional IPv4), put on the interface here; never the address
+# the relay answers on: abuse reports and blocklists for what devices do then name that address alone.
 # Prints the interface's WireGuard public key (GHOST_VPN_SERVER) at the end. Safe to run again.
 set -euo pipefail
 
@@ -16,11 +16,25 @@ PORT="${PORT:-51820}"
 NET="10.64.${SUBNET}.0/24"
 GW="10.64.${SUBNET}.1"
 
-if ! ip -4 -o addr show | awk '{print $4}' | cut -d/ -f1 | grep -qx "$EXIT_IP"; then
-  echo "EXIT_IP $EXIT_IP is not on any interface here: add it first" >&2
-  exit 1
+# The second address on the interface the default route leaves by: now, and in netplan for after a restart (its own
+# file, so cloud-init's is left as it is; not applied now, which could drop the network for a moment).
+OUT_IF="$(ip -4 route show default | awk '{for (i=1;i<NF;i++) if ($i=="dev") print $(i+1)}' | head -1)"
+[ -n "$OUT_IF" ] || { echo "no default route" >&2; exit 1; }
+if ! ip -4 -o addr show dev "$OUT_IF" | awk '{print $4}' | cut -d/ -f1 | grep -qx "$EXIT_IP"; then
+  ip addr add "${EXIT_IP}/32" dev "$OUT_IF"
 fi
-OUT_IF="$(ip -4 -o addr show | awk -v ip="$EXIT_IP" '{split($4,a,"/"); if (a[1]==ip) print $2}' | head -1)"
+MAC="$(cat /sys/class/net/${OUT_IF}/address)"
+cat > /etc/netplan/60-ghost-vpn-exit.yaml <<YAML
+network:
+  version: 2
+  ethernets:
+    ${OUT_IF}:
+      match:
+        macaddress: "${MAC}"
+      set-name: "${OUT_IF}"
+      addresses: [${EXIT_IP}/32]
+YAML
+chmod 600 /etc/netplan/60-ghost-vpn-exit.yaml
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get install -y -q wireguard-tools nftables iproute2 >/dev/null
@@ -43,6 +57,14 @@ chmod 600 /etc/wireguard/wg0.conf
 
 sysctl -q -w net.ipv4.ip_forward=1
 echo 'net.ipv4.ip_forward = 1' > /etc/sysctl.d/90-ghost-vpn.conf
+
+# UFW, where it is on, drops what it isn't told to pass, forwarded packets among them: WireGuard's port in, and the
+# tunnel's packets out of the server (only out: nothing from the internet is forwarded into the tunnel but answers).
+if command -v ufw >/dev/null && ufw status | grep -q '^Status: active'; then
+  ufw allow "${PORT}/udp" comment 'ghost-vpn wireguard' >/dev/null
+  ufw route allow in on wg0 out on "$OUT_IF" comment 'ghost-vpn out' >/dev/null
+  sed -i 's/^#\?net\/ipv4\/ip_forward=.*/net\/ipv4\/ip_forward=1/' /etc/ufw/sysctl.conf
+fi
 
 # Its own table, so the server's other rules are left as they are.
 cat > /etc/nftables.d-ghost-vpn.nft <<NFT
