@@ -538,6 +538,33 @@ someone who is connected is never written. After a clean stop the hub's `since` 
 start of the hub before, since nothing it kept went with the restart; after a crash, or where another relay's packets
 waited in memory, it is the new start.
 
+## Stardust (`/reward`, `/rewards`, `/stardust`)
+
+Stardust is the app's points, kept by the relay that keeps them (`handles.dart`). The app's `docs/stardust_token.md`
+has the whole design: why Monad, the two contracts in the app's `contracts/stardust/`, and every way to game it that
+was thought of. On this side, each part off unless its setting is on (`deploy/relay.env.example` names them all):
+
+- **Buckets** (`stardust_buckets.dart`, `GHOST_STARDUST=1`): gifts are bound (spent in the app and sent to friends,
+  arriving bound, never withdrawn), earnings held 30 days and taken back where they were faked, and only what is free
+  may leave. Sending held Stardust is refused (`held`). The admin page frees bound Stardust (`admin-release`), takes
+  back a relay's held days (`admin-clawback`, `relay:<name>`) and what an invite that was not a person was paid
+  (`admin-fake-invite`).
+- **Relays** (`rewards.dart`): a keeper's relay answers `/reward?c=<number>` signed by its federation key, so a file
+  can't pass for a relay (`GHOST_REWARDS_SIGNED=1` counts only signed answers); `GHOST_STARDUST_RELAY_POOL` shares a
+  fixed number a day among all relays, one a network and a keeper's by halves.
+- **Invites** (`invite_rewards.dart`, `GHOST_STARDUST_INVITES=1`): paid bound when the person invited is active seven
+  days in their first 30, and again at 30 days if they write to three established people other than the inviter. Who
+  invited whom is the first invite left for the number they verify; a number counts once, ever.
+- **The chain** (`stardust_bridge.dart`, `eip712.dart`): a linked wallet, withdrawals as EIP-712 vouchers the bridge
+  contract mints against, deposits by a one-time code the token burns with, each read only once final and the same at
+  every RPC asked, and an alarm for any claim this relay never signed.
+
+On Monad's testnet (chain 10143) since 8 December 2026: `GHOST_STARDUST_TOKEN=0xe91003a0DB71E25B705B2f97fDD03739B4C30ee6`,
+`GHOST_STARDUST_BRIDGE=0x76210Ae6b7b7527da46ec1211ef656bB95590203`, `GHOST_STARDUST_FROM_BLOCK=86458635`. Its RPCs take
+log queries of 100 blocks at most, which is the bridge's window. `tool/stardust_check.dart` runs this relay's own bridge
+code against deployed contracts (a claim, the same voucher refused, a deposit credited once, a cancel, a lapse, the
+alarm) and needs Foundry's `cast` for the transactions; it held on the testnet the day they were deployed.
+
 ## On our server
 
 **Deploy the relay before any app that deletes an account from a removed device** (the `web` branch's change; the

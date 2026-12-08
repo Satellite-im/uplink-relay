@@ -17,6 +17,7 @@ import 'manage_link.dart';
 import 'moves.dart';
 import 'p256.dart';
 import 'public_relays.dart';
+import 'rewards.dart';
 import 'sha256.dart';
 
 /// Whether this relay links with other relays: its keeper's choice (`GHOST_FED`).
@@ -629,6 +630,11 @@ class Federation {
 
   /// A signature of this relay's over [message], with a number of its own made for it and never used again.
   List<int> _sign(List<int> message) => P256.sign(_scalar, message, _freshScalar());
+
+  /// What this relay's `GET /reward?c=…` signs to show it holds its own key (rewards.dart, [RewardCard]): the words
+  /// `ghost-reward v2`, the asker's number [c], this relay's name and its keeper's id [to]. Only words of that shape are
+  /// signed here, so nothing else this key signs can be made of it. Null where federation is off.
+  List<int>? signReward(String c, String to) => !on ? null : _sign(utf8.encode(RewardCard.words(c, id, to)));
 
   /// What a hub's hello says to prove this relay holds the key its card names, for the connection with the hub's number
   /// [nonce], reached as [reachedAs] (the node id dialled over Direct, or the relay's name in memory): this relay's
