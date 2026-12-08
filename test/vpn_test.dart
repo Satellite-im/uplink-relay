@@ -47,8 +47,8 @@ void main() {
 
   VpnNode nodeAt(String code, int subnet, List<int> key) => VpnNode(code: code, city: code.toUpperCase(), endpoint: '$code.example:51820', server: serverWg, key: P256.publicOf(key), api: 'https://$code.example/vpn-node', subnet: subnet);
 
-  Future<void> open({int freeBytes = 5 * VpnConfig.gb, int nodeLeases = 100}) async {
-    final config = VpnConfig(key: authorityKey, nodes: [nodeAt('ewr', 3, nodeKey), nodeAt('lhr', 8, otherNodeKey)], freeBytes: freeBytes, nodeLeases: nodeLeases);
+  Future<void> open({int freeBytes = 5 * VpnConfig.gb, int nodeLeases = 100, int stardustGbMonth = 100}) async {
+    final config = VpnConfig(key: authorityKey, nodes: [nodeAt('ewr', 3, nodeKey), nodeAt('lhr', 8, otherNodeKey)], freeBytes: freeBytes, nodeLeases: nodeLeases, stardustGbMonth: stardustGbMonth);
     relay = Relay(
         vpn: VpnAuthority(
             config: config,
@@ -301,6 +301,21 @@ void main() {
     final (_, u) = await ask('/vpn/usage', {}, maya);
     expect(u['usage']['used'], 4242);
     expect(u['usage']['wallet'], maya.address);
+  });
+
+  test('a wallet buys at most GHOST_VPN_STARDUST_GB_MONTH for Stardust in any 30 days', () async {
+    String fresh(int n) => n.toRadixString(16).padLeft(32, '0');
+    await relay.stop();
+    await open(stardustGbMonth: 25);
+    stardust[maya.id] = 100000;
+    expect((await lease(maya)).$1, 200);
+    expect((await ask('/vpn/buy', {'gb': 20, 'id': fresh(1)}, maya)).$1, 200);
+    expect((await ask('/vpn/buy', {'gb': 5, 'id': fresh(2)}, maya)).$1, 200, reason: '25 GB, the most');
+    final (s, j) = await ask('/vpn/buy', {'gb': 1, 'id': fresh(3)}, maya);
+    expect((s, j['error']), (429, 'buy_cap'));
+    expect(stardust[maya.id], 100000 - 25 * 200, reason: 'nothing taken for the refused one');
+    clock = clock.add(const Duration(days: 31));
+    expect((await ask('/vpn/buy', {'gb': 5, 'id': fresh(4)}, maya)).$1, 200, reason: 'the first buying is past 30 days');
   });
 
   test('more data is bought with Stardust, once for each buying, and kept past the month', () async {

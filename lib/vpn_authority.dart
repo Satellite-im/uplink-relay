@@ -16,9 +16,10 @@ import 'vpn_lease.dart';
 /// - `GHOST_VPN_NODES`: the file listing the nodes, a JSON list of [VpnNode]s (`vpn_nodes.json` in the data folder
 ///   unless set).
 /// - `GHOST_VPN_FREE_GB` (5), `GHOST_VPN_MBIT` (20), `GHOST_VPN_NODE_LEASES` (100), `GHOST_VPN_NODE_MONTH_GB` (1000),
-///   `GHOST_VPN_MIN_DAYS` (7), `GHOST_VPN_LEASE_HOURS` (24), `GHOST_VPN_BILLING` (off).
+///   `GHOST_VPN_MIN_DAYS` (7), `GHOST_VPN_LEASE_HOURS` (24), `GHOST_VPN_BILLING` (off), `GHOST_VPN_STARDUST_PER_GB` (200),
+///   `GHOST_VPN_STARDUST_GB_MONTH` (100: the most GB a wallet may buy for Stardust in 30 days).
 class VpnConfig {
-  const VpnConfig({required this.key, required this.nodes, this.freeBytes = 5 * gb, this.mbit = 20, this.nodeLeases = 100, this.nodeMonthBytes = 1000 * gb, this.minDays = 7, this.leaseFor = const Duration(hours: 24), this.billing = false, this.stardustPerGb = 200, this.packs = const [1, 5, 20]});
+  const VpnConfig({required this.key, required this.nodes, this.freeBytes = 5 * gb, this.mbit = 20, this.nodeLeases = 100, this.nodeMonthBytes = 1000 * gb, this.minDays = 7, this.leaseFor = const Duration(hours: 24), this.billing = false, this.stardustPerGb = 200, this.packs = const [1, 5, 20], this.stardustGbMonth = 100});
 
   static const gb = 1000 * 1000 * 1000;
 
@@ -35,6 +36,10 @@ class VpnConfig {
   /// stardust"), and the sizes sold, in GB. 0: none sold for Stardust.
   final int stardustPerGb;
   final List<int> packs;
+
+  /// The most a wallet may buy for Stardust in any 30 days, in GB (`GHOST_VPN_STARDUST_GB_MONTH`, 100): so Stardust
+  /// earned or bought in bulk can't make one wallet a node's whole month. 0: no limit.
+  final int stardustGbMonth;
 
   /// Null where `GHOST_VPN_KEY` is unset; anything set wrong is said in [problems] and read as its default.
   static VpnConfig? fromEnvironment(Map<String, String> env, Directory dataDir, List<String> problems) {
@@ -87,6 +92,7 @@ class VpnConfig {
       billing: (env['GHOST_VPN_BILLING'] ?? '').trim().toLowerCase() == 'on',
       stardustPerGb: number('GHOST_VPN_STARDUST_PER_GB', 200, 0, 1000000),
       packs: _packs(env['GHOST_VPN_PACKS'], problems),
+      stardustGbMonth: number('GHOST_VPN_STARDUST_GB_MONTH', 100, 0, 100000),
     );
   }
 }
@@ -166,6 +172,7 @@ class VpnAuthority {
     'no_wallet': 'Connect the VPN once with your wallet, then buy more data.',
     'pack': 'Pick one of the sizes on offer.',
     'not_enough': 'You don\'t have enough stardust.',
+    'buy_cap': 'That\'s more VPN data than a wallet can buy in 30 days.',
     'rate_limited': 'Too many at once. Try again in a while.',
     'bad_signature': 'The app\'s signature didn\'t check out. Make sure your clock is right, then try again.',
     'bad_request': 'That couldn\'t be read.',
@@ -488,6 +495,7 @@ class VpnAuthority {
     }
     if (wallet == null) return refuse(HttpStatus.forbidden, 'no_wallet');
     if (!config.packs.contains(gb)) return refuse(HttpStatus.badRequest, 'pack');
+    if (config.stardustGbMonth > 0 && _boughtLately(wallet) + gb > config.stardustGbMonth) return refuse(HttpStatus.tooManyRequests, 'buy_cap');
     final price = gb * config.stardustPerGb;
     final left = spend(hubId, price, 'VPN data: $gb GB');
     if (left == null) return refuse(HttpStatus.paymentRequired, 'not_enough');
@@ -496,6 +504,17 @@ class VpnAuthority {
     _bought[id] = {'by': hubId, 'wallet': wallet, 'gb': gb, 'stardust': price, 'at': _now().millisecondsSinceEpoch};
     _write();
     return answer(HttpStatus.ok, {'ok': true, 'usage': _usage(wallet, hubId), 'stardust': left});
+  }
+
+  /// The GB [wallet] bought for Stardust in the last 30 days ([VpnConfig.stardustGbMonth]).
+  int _boughtLately(String wallet) {
+    final since = _now().subtract(const Duration(days: 30)).millisecondsSinceEpoch;
+    var gb = 0;
+    for (final b in _bought.values) {
+      final at = b['at'];
+      if (b['wallet'] == wallet && at is int && at > since) gb += b['gb'] as int? ?? 0;
+    }
+    return gb;
   }
 
   Future<void> _report(List<int> key, Map<String, dynamic> j, Future<void> Function(int, Map<String, Object?>) answer, Future<void> Function(int, String) refuse) async {
