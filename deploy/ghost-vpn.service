@@ -9,7 +9,9 @@ Requires=wg-quick@wg0.service
 [Service]
 User=ghost-vpn
 Group=ghost-vpn
-ExecStart=/opt/ghost-vpn/vpn_node --env /etc/ghost-vpn/env --data /var/lib/ghost-vpn
+# Its settings are root's alone: systemd reads them, the program never opens the file.
+EnvironmentFile=/etc/ghost-vpn/env
+ExecStart=/opt/ghost-vpn/vpn_node --env /nonexistent --data /var/lib/ghost-vpn
 Restart=always
 RestartSec=5
 AmbientCapabilities=CAP_NET_ADMIN
