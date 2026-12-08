@@ -27,6 +27,10 @@ import 'package:ghost_relay/stardust_bridge.dart';
 /// back once a final block is past its deadline; a voucher signed with the key but not by this relay sounds the alarm
 /// and stops the bridge here; and, given the guardian's key, the alarm pauses the contract (the owner unpauses it
 /// after, so the bridge is left as it was found).
+///
+/// **Never against a bridge a relay is watching.** Every claim this makes is one that relay never signed: its alarm
+/// stops it, and with the guardian's key it pauses the contract. Run it on fresh contracts, before any relay has
+/// their addresses, and give the relay a `GHOST_STARDUST_FROM_BLOCK` after this run's last transaction.
 Future<void> main(List<String> args) async {
   final a = _args(args);
   String need(String name) => a[name] ?? (throw ArgumentError('--$name is needed'));

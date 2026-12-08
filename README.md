@@ -567,12 +567,14 @@ was thought of. On this side, each part off unless its setting is on (`deploy/re
 
 On Monad's testnet (chain 10143) since 8 December 2026, deployed again that day after a review:
 `GHOST_STARDUST_TOKEN=0x8df96Ad3F991B50A23D94b5ab51ed87a266b5adB`,
-`GHOST_STARDUST_BRIDGE=0x930E25719b31b4FF3f3F6169518409bfd3Fe2693`, `GHOST_STARDUST_FROM_BLOCK=86469255` (the earlier
-two are paused). Its RPCs take log queries of 100 blocks at most, which is the bridge's window.
+`GHOST_STARDUST_BRIDGE=0x930E25719b31b4FF3f3F6169518409bfd3Fe2693`, deployed in block 86469255 (the earlier two are
+paused). uplink-main reads them from `GHOST_STARDUST_FROM_BLOCK=86471197`: a relay's start block must come after
+`tool/stardust_check.dart`'s run, whose claims it never signed and its alarm would stop on. Its RPCs take log queries of 100 blocks at most, which is the bridge's window.
 `tool/stardust_check.dart` runs this relay's own bridge code against deployed contracts (a claim, the same voucher
 refused, a deposit credited once, an unknown code kept aside, a cancel, a lapse, the alarm stopping the bridge here and
 the guardian pausing the contract, `--guardian-key`) and needs Foundry's `cast` for the transactions; it held on the
-testnet against these addresses.
+testnet against these addresses. Never run it against a bridge a relay is watching: that relay's alarm would stop it
+and pause the contract.
 
 ## On our server
 
