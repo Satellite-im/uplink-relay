@@ -27,6 +27,7 @@ import 'package:ghost_relay/usage_pass.dart';
 import 'package:ghost_relay/relay.dart';
 import 'package:ghost_relay/souls_send.dart';
 import 'package:ghost_relay/turn.dart';
+import 'package:ghost_relay/vpn_authority.dart';
 import 'package:ghost_relay/settings_file.dart';
 import 'package:ghost_relay/web_app.dart';
 import 'package:ghost_relay/ws_door.dart';
@@ -205,7 +206,13 @@ Future<void> _main(List<String> args) async {
   // to a chain's public servers (chain_pass.dart; GHOST_CHAIN=off for none, GHOST_CHAIN_HOSTS).
   final usage = UsagePass.fromEnvironment(env);
   final chain = ChainPass.fromEnvironment(env);
-  final relay = Relay(dataDir: data, verbose: verbose, hub: hub, files: files, shares: Shares(dir: Directory('${data.path}/shares'), files: files), rewards: rewards, rewardCard: rewardCard, feedback: feedback, market: market, bounty: Bounty(key: Bounty.keyFrom(env), give: handles.giveBounty), souls: SoulsSend(send: handles.sendSouls, receiptOf: handles.soulsReceipt, soulsOf: handles.soulsOf), peek: Peek(), usage: usage, chain: chain, hop: hop, web: web, appOrigin: appOrigin);
+  final vpnProblems = <String>[];
+  final vpnConfig = VpnConfig.fromEnvironment(env, data, vpnProblems);
+  for (final p in vpnProblems) {
+    stderr.writeln('relay: $p');
+  }
+  final vpn = vpnConfig == null ? null : VpnAuthority(config: vpnConfig, madeDayOf: accounts.madeDayOf, spendStardust: handles.spendSouls, dataDir: data);
+  final relay = Relay(dataDir: data, verbose: verbose, hub: hub, files: files, shares: Shares(dir: Directory('${data.path}/shares'), files: files), rewards: rewards, rewardCard: rewardCard, feedback: feedback, market: market, bounty: Bounty(key: Bounty.keyFrom(env), give: handles.giveBounty), souls: SoulsSend(send: handles.sendSouls, receiptOf: handles.soulsReceipt, soulsOf: handles.soulsOf), peek: Peek(), usage: usage, chain: chain, hop: hop, web: web, appOrigin: appOrigin, vpn: vpn);
   final got = await relay.start(host: host, port: port);
   // A circle relay: a hop that reaches it over a link is a connection to its own hub, made here.
   if (federation != null && fedConfig.grantsFile.isNotEmpty) {

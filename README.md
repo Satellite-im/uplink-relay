@@ -478,6 +478,27 @@ then `systemctl restart tor`, and `cat /var/lib/tor/uplink/hostname` is the addr
 `/var/lib/tor/uplink/hs_ed25519_secret_key`: it is the address. Add the line to the relay's env file and restart
 the relay; `deploy-relay.mjs --env` replaces the whole file, so give it everything that was in it as well.
 
+## The VPN (`/vpn`, `/vpn-node`)
+
+A WireGuard VPN for the app, in two programs that meet only in signed messages, so its servers can move off the relays
+by being started elsewhere:
+
+- **The authority** (lib/vpn_authority.dart), in this relay where `GHOST_VPN_KEY` is set: who may connect and how much
+  they have. A wallet signs every connection (personal_sign over the authority's one-time challenge); the account must
+  be a week old (`GHOST_VPN_MIN_DAYS`), one wallet to an account. 5 GB a month free (`GHOST_VPN_FREE_GB`) at 20 Mbit/s
+  (`GHOST_VPN_MBIT`); each node at most 100 at once (`GHOST_VPN_NODE_LEASES`) and 1 TB a month
+  (`GHOST_VPN_NODE_MONTH_GB`). More is bought with Stardust (`/vpn/buy`, `GHOST_VPN_STARDUST_PER_GB`, 200, in
+  `GHOST_VPN_PACKS` sizes, 1,5,20 GB), spent after the free GB and kept from month to month; with money later
+  (`/vpn/topup`, off). The nodes are listed in `vpn_nodes.json` in the data folder (`GHOST_VPN_NODES` to name another):
+  `[{code, city, endpoint, server, key, api, subnet, lat?, lon?}]`. Kept in `vpn.json`: byte counts by wallet and node.
+- **A node** (bin/vpn_node.dart, deploy/ghost-vpn.service) beside `wg0`: takes the authority's signed leases at
+  `/vpn-node/join`, adds the device with its speed, and reports byte counts each minute. deploy/vpn-setup.sh makes its
+  server ready: `wg0` on 10.64.N.0/24, its traffic out of a second address (`EXIT_IP`, never the relay's own), mail
+  ports and private ranges shut, nothing of the server reachable from the tunnel. The web server passes `/vpn-node/*`
+  to it (127.0.0.1:18790).
+
+Neither keeps or logs where anyone goes: only how many bytes each lease carried.
+
 ## What it keeps, and what it can see
 
 `relay-data/channels.json` holds, for each pairing, the channel, the SHA-256 of its token and the day it was last

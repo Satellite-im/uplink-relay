@@ -16,6 +16,7 @@ import 'peek.dart';
 import 'usage_pass.dart';
 import 'sha256.dart';
 import 'souls_send.dart';
+import 'vpn_authority.dart';
 import 'web_app.dart';
 import 'ws_door.dart';
 
@@ -33,7 +34,7 @@ import 'ws_door.dart';
 /// - A channel is removed when either end says so (unpairing), or after ninety days unused. One made for pairing
 ///   (`temp`) lives ten minutes at most, goes as soon as both ends have left it, and is never written to disk.
 class Relay {
-  Relay({this.dataDir, DateTime Function()? now, this.verbose = false, this.hub, this.files, this.shares, this.rewards, this.rewardCard, this.feedback, this.market, this.bounty, this.souls, this.peek, this.usage, this.chain, this.hop, this.web, this.appOrigin, WireBudget? wire})
+  Relay({this.dataDir, DateTime Function()? now, this.verbose = false, this.hub, this.files, this.shares, this.rewards, this.rewardCard, this.feedback, this.market, this.bounty, this.souls, this.peek, this.usage, this.chain, this.hop, this.web, this.appOrigin, this.vpn, WireBudget? wire})
       : _now = now ?? DateTime.now,
         wire = wire ?? hub?.wire ?? WireBudget.shared;
 
@@ -93,6 +94,9 @@ class Relay {
 
   /// Souls sent from one person to another (souls_send.dart), under `/souls/send` and `/souls/receipt`; none where null.
   final SoulsSend? souls;
+
+  /// Who may use the VPN and how much (vpn_authority.dart), under `/vpn`; none where null (`GHOST_VPN_KEY` unset).
+  final VpnAuthority? vpn;
 
   /// The Marketplace, plugins from other developers and their review (market.dart), served under `/market`; none where
   /// null.
@@ -308,6 +312,8 @@ class Relay {
       await request.response.close();
       return;
     }
+    // The VPN's authority (vpn_authority.dart): plain HTTP under /vpn.
+    if (!upgrade && segments.length == 2 && segments.first == 'vpn' && vpn != null) return vpn!.handle(request, segments);
     // A hop to another relay (hop.dart): what it goes to, or, as a WebSocket, the hop itself.
     if (segments.length == 1 && segments.first == 'hop' && hop != null) return hop!.handle(request);
     if (!upgrade || !_hex(name, 32)) {

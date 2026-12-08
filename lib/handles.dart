@@ -334,6 +334,18 @@ class Handles {
     return (error: null, again: false);
   }
 
+  /// Takes [n] souls from [id] for something bought elsewhere on this relay (the VPN's data, vpn_authority.dart),
+  /// logged with [why] (`by: vpn`) and the new count told to them where connected: their total after, or null and
+  /// nothing taken where they have fewer than [n].
+  int? spendSouls(String id, int n, String why) {
+    if (n <= 0 || soulsOf(id) < n) return null;
+    _souls[id] = soulsOf(id) - n;
+    _grant(id, {'souls': -n, 'why': why.length > 200 ? why.substring(0, 200) : why, 'by': 'vpn'});
+    _changed();
+    _here[id]?.call(_soulsMessage(id));
+    return soulsOf(id);
+  }
+
   /// How many souls [id] has, and the special badges it was given.
   int soulsOf(String id) => _souls[id] ?? 0;
 
