@@ -361,10 +361,12 @@ class Handles {
 
   /// Takes [n] souls from [id] for something bought elsewhere on this relay (the VPN's data, vpn_authority.dart),
   /// logged with [why] (`by: vpn`) and the new count told to them where connected: their total after, or null and
-  /// nothing taken where they have fewer than [n].
+  /// nothing taken where they have fewer than [n]. Spent as the shop spends, bound Stardust first
+  /// (stardust_buckets.dart).
   int? spendSouls(String id, int n, String why) {
     if (n <= 0 || soulsOf(id) < n) return null;
     _souls[id] = soulsOf(id) - n;
+    buckets?.spent(id, n, soulsOf(id));
     _grant(id, {'souls': -n, 'why': why.length > 200 ? why.substring(0, 200) : why, 'by': 'vpn'});
     _changed();
     _here[id]?.call(_soulsMessage(id));

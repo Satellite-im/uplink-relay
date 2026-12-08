@@ -86,6 +86,16 @@ void main() {
     expect(handles.soulsOf(maya), 100);
   });
 
+  test('VPN data bought with Stardust spends as the shop does: bound first', () async {
+    await open(welcome: 0);
+    await named(maya, 'maya');
+    handles.giveBounty(maya, 300, 'A bug found');
+    handles.creditFree(maya, 500, 'From the chain', 'chain');
+    expect(handles.spendSouls(maya, 400, 'VPN: 4 GB'), 400);
+    expect((buckets.boundOf(maya), buckets.freeOf(maya, handles.soulsOf(maya))), (0, 400));
+    expect(handles.takeFree(maya, 400, 'To the chain', 'chain'), isTrue, reason: 'what was free stays free');
+  });
+
   test('taking back what was held: what is left is taken, what was spent is owed, and earnings pay it', () async {
     await open(welcome: 0);
     await named(maya, 'maya');
