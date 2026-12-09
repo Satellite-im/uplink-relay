@@ -380,6 +380,20 @@ class StardustV2 {
     return true;
   }
 
+  /// v1's tokens moved to v2 (tool/stardust_v1_to_v2.dart, the relay stopped): [n] whole Stardust minted to [wallet]
+  /// for [who] (an account, or `wallet:<address>` for one no account linked) under [key], once a key. Whether it was
+  /// queued now; the relay sends it as it sends every mint, and its watcher knows its claim as one of its own.
+  bool addV1(String who, String wallet, int n, String key) {
+    if (_broken || n <= 0 || hasMove(key)) return false;
+    _queue(who, wallet.toLowerCase(), n, 'Moved from Stardust v1', 'v1', move: key);
+    (_moved[who] ??= []).add({'key': key, 'wallet': wallet.toLowerCase(), 'v1': true, 'n': n, 'at': _now().millisecondsSinceEpoch});
+    _save();
+    return true;
+  }
+
+  /// Whether a move under [key] was queued here.
+  bool hasMove(String key) => _mints.values.any((m) => m.move == key);
+
   /// What was moved for [id], oldest first.
   List<Map<String, Object?>> movesOf(String id) => List.unmodifiable(_moved[id] ?? const []);
 
@@ -991,7 +1005,7 @@ class StardustV2Config {
 /// What v2 reads of the chain beyond v1's: a call's one-word answer, and a transaction's receipt.
 abstract class StardustV2Chain implements StardustChain {
   /// `eth_call` to [to] with [data] at the newest block: the least the RPCs say (the most with [most]), or null.
-  Future<BigInt?> read(String to, List<int> data, {bool most = false});
+  Future<BigInt?> read(String to, List<int> data, {bool most = false, int? block});
 
   /// A transaction's receipt: 1 where it went through, 0 where it reverted, null where there is none yet.
   Future<int?> receipt(String tx);
@@ -1010,10 +1024,10 @@ class RpcChainV2 extends RpcChain implements StardustV2Chain {
   RpcChainV2(super.urls, {super.post});
 
   @override
-  Future<BigInt?> read(String to, List<int> data, {bool most = false}) async {
+  Future<BigInt?> read(String to, List<int> data, {bool most = false, int? block}) async {
     final all = await ask('eth_call', [
       {'to': to, 'data': Eip712.hex0x(data)},
-      'latest',
+      block == null ? 'latest' : '0x${block.toRadixString(16)}',
     ]);
     if (all == null) return null;
     try {

@@ -27,7 +27,7 @@ class FakeChain implements StardustV2Chain, StardustSend {
   final Map<String, int> receipts = {};
   final List<(String, String, List<int>)> _pool = [];
   final List<String> sent = [];
-  bool refuseSends = false;
+  bool refuseSends = false, pausedV1 = false;
   int _tx = 0;
 
   static final BigInt unit = BigInt.from(10).pow(18);
@@ -118,11 +118,13 @@ class FakeChain implements StardustV2Chain, StardustSend {
   Future<int?> statusOf(String bridge, List<int> id, int block) async => null;
 
   @override
-  Future<BigInt?> read(String to, List<int> data, {bool most = false}) async {
+  Future<BigInt?> read(String to, List<int> data, {bool most = false, int? block}) async {
     final sel = Eip712.hex0x(data.sublist(0, 4));
-    final who = '0x${Eip712.hex0x(data.sublist(4 + 12, 36)).substring(2)}';
+    final who = data.length < 36 ? '' : '0x${Eip712.hex0x(data.sublist(4 + 12, 36)).substring(2)}';
     if (sel == Eip712.hex0x(Abi.selector('balanceOf(address)'))) return balances[who] ?? BigInt.zero;
     if (sel == Eip712.hex0x(Abi.selector('nonces(address)'))) return nonces[who] ?? BigInt.zero;
+    if (sel == Eip712.hex0x(Abi.selector('totalSupply()'))) return balances.values.fold<BigInt>(BigInt.zero, (a, b) => a + b);
+    if (sel == Eip712.hex0x(Abi.selector('paused()'))) return pausedV1 ? BigInt.one : BigInt.zero;
     return null;
   }
 
