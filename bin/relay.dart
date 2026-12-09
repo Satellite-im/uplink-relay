@@ -32,6 +32,7 @@ import 'package:ghost_relay/souls_send.dart';
 import 'package:ghost_relay/eth_tx.dart';
 import 'package:ghost_relay/stardust_bridge.dart';
 import 'package:ghost_relay/stardust_buckets.dart';
+import 'package:ghost_relay/stardust_v2.dart';
 import 'package:ghost_relay/turn.dart';
 import 'package:ghost_relay/vpn_authority.dart';
 import 'package:ghost_relay/settings_file.dart';
@@ -327,6 +328,43 @@ Future<void> _main(List<String> args) async {
     stderr.writeln('relay: $p');
   }
   final vpn = vpnConfig == null ? null : VpnAuthority(config: vpnConfig, madeDayOf: accounts.madeDayOf, spendStardust: handles.spendSouls, dataDir: data);
+  // Stardust v2, the chain as the only ledger (stardust_v2.dart), with v1 on and GHOST_STARDUST_V2_TOKEN,
+  // GHOST_STARDUST_V2_BRIDGE, GHOST_STARDUST_V2_FROM_BLOCK and GHOST_STARDUST_PAYER_KEY_FILE set (the payer: the token's
+  // spender, with the chain's coin for gas). Earnings are minted to wallets, spends and sends are signed by them, and
+  // an account's kept Stardust moves to its wallet the moment it links one. Withdrawing and depositing stop.
+  final v2Config = StardustV2Config.from(env, stardustConfig);
+  final v2 = stardust == null || v2Config == null
+      ? null
+      : StardustV2(
+          config: v2Config,
+          chain: RpcChainV2(v2Config.rpc),
+          payer: PayerKey(chainId: v2Config.chainId, rpc: v2Config.rpc, key: v2Config.payerKey),
+          walletOf: stardust.walletOf,
+          kinds: StardustKindsOf(
+            shop: handles.shopQuote,
+            shopDone: handles.shopBought,
+            send: handles.sendQuote,
+            sendDone: handles.sendDone,
+            vpn: vpn?.stardustQuote,
+            vpnDone: vpn == null ? null : (id, n, gb, vpnId) => vpn.stardustBought(id, n, gb, vpnId),
+          ),
+          dataDir: data,
+          alarm: (words) => stderr.writeln('STARDUST ALARM: $words'),
+          guardians: [
+            for (final at in [v2Config.token, v2Config.bridge]) ?StardustGuardian.from(env, chainId: v2Config.chainId, bridge: at, rpc: v2Config.rpc),
+          ],
+          tell: handles.tellSouls,
+          say: handles.sayTo,
+        );
+  if (stardust != null && v2 != null) {
+    handles.chainLedger = v2;
+    stardust
+      ..onLinked = ((id, wallet) => v2.linked(id, wallet, plan: handles.planMove, clear: handles.clearForMove))
+      ..v2Info = v2.info
+      ..v2Route = v2.route;
+    vpn?.chainOnly = true;
+    hub.onSettled.add(v2.moved);
+  }
   // handles.json is read as the hub starts: the buckets are turned on right after it ([Relay.onLoaded]), before any
   // request is taken, the balances there then bound once.
   void bucketsOn() {
@@ -339,6 +377,14 @@ Future<void> _main(List<String> args) async {
       ..load()
       ..seed(handles.balances);
     handles.buckets = buckets;
+    // v2: what accounts with a wallet still keep here (earned before v2 was on) moves to their wallets now.
+    if (stardust != null && v2 != null) {
+      stardust.load();
+      v2.load();
+      final moved = v2.sweep(stardust.linkedWallets, plan: handles.planMove, clear: handles.clearForMove);
+      stdout.writeln('relay: Stardust v2 on (token ${v2Config!.token}, payer ${v2Config.payer}); $moved accounts moved to their wallets at start');
+      v2.start();
+    }
   }
 
   final relay = Relay(onLoaded: bucketsOn, dataDir: data, verbose: verbose, hub: hub, files: files, shares: Shares(dir: Directory('${data.path}/shares'), files: files), rewards: rewards, rewardCard: rewardCard, stardust: stardust, feedback: feedback, market: market, bounty: Bounty(key: Bounty.keyFrom(env), give: handles.giveBounty), souls: SoulsSend(send: handles.sendSouls, receiptOf: handles.soulsReceipt, soulsOf: handles.soulsOf), peek: Peek(), usage: usage, chain: chain, hop: hop, web: web, appOrigin: appOrigin, vpn: vpn);
