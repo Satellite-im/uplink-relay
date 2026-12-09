@@ -546,6 +546,19 @@ class StardustV2 {
     _save();
   }
 
+  /// Whether [m]'s voucher is signed by the signer key under v2's bridge domain, as the bridge checks it.
+  bool _signedForV2(_Mint m) {
+    final id = m.id, sig = m.sig;
+    if (id == null || sig == null) return false;
+    final v = Voucher(to: m.to, amount: BigInt.from(m.n) * unit, id: Eip712.unhex(id), deadline: m.deadline);
+    return Secp256k1.signerOfDigest(voucherDigest(v, config.chainId, config.bridge), Eip712.unhex(sig)) == Secp256k1.addressOfScalar(config.signerKey);
+  }
+
+  /// A mint voucher's digest under v2's bridge domain ("Stardust Bridge", "2", the chain, the bridge). Not
+  /// [Voucher.digest], which is v1's ("1"): a voucher signed under it is refused by v2's bridge as WrongSigner.
+  static List<int> voucherDigest(Voucher v, int chainId, String bridge) =>
+      Eip712.digest(Eip712.domainSeparator(name: Voucher.domainName, version: '2', chainId: chainId, verifyingContract: bridge), v.structHash());
+
   Future<void> _sendMints() async {
     final now = _now();
     final ms = now.millisecondsSinceEpoch;
@@ -554,13 +567,14 @@ class StardustV2 {
       if (m.state == 'sent' && ms - m.sentAt < config.resendAfter.inMilliseconds) continue;
       if (m.retryAt > ms) continue;
       // A voucher whose deadline is near or past is signed again under a new id; the old one can't be claimed after it.
-      if (m.sig == null || m.deadline * 1000 < ms + config.resendAfter.inMilliseconds * 2) {
+      // One signed under another domain than v2's bridge (v1's "1", before 2026-12-09's fix) can never be claimed.
+      if (m.sig == null || m.deadline * 1000 < ms + config.resendAfter.inMilliseconds * 2 || !_signedForV2(m)) {
         if (m.sig != null) m.ids.add(m.id!);
         final v = Voucher(to: m.to, amount: BigInt.from(m.n) * unit, id: Eip712.unhex(_newKey()), deadline: now.add(config.voucherLife).millisecondsSinceEpoch ~/ 1000);
         m
           ..id = Eip712.hex0x(v.id)
           ..deadline = v.deadline
-          ..sig = Eip712.hex0x(Secp256k1.signDigest(config.signerKey, v.digest(config.chainId, config.bridge)))
+          ..sig = Eip712.hex0x(Secp256k1.signDigest(config.signerKey, voucherDigest(v, config.chainId, config.bridge)))
           ..state = 'signed';
         _save();
       }

@@ -72,7 +72,7 @@ class FakeChain implements StardustV2Chain, StardustSend {
     if (to == bridge && sel == Eip712.hex0x(Abi.selector(Abi.claim))) {
       final v = Voucher(to: _addr(d, 0), amount: _num(d, 1), id: Eip712.unhex(_word(d, 2)), deadline: _num(d, 3).toInt());
       final sig = _bytesAt(d, 4);
-      if (used.contains(_word(d, 2)) || Secp256k1.signerOfDigest(v.digest(10143, bridge), sig) != signer) return false;
+      if (used.contains(_word(d, 2)) || Secp256k1.signerOfDigest(StardustV2.voucherDigest(v, 10143, bridge), sig) != signer) return false;
       used.add(_word(d, 2));
       balances[v.to] = (balances[v.to] ?? BigInt.zero) + v.amount;
       log(bridge, [StardustV2.claimedTopic, _word(d, 2), topicOf(v.to)], data([v.amount]), tx);
@@ -239,8 +239,8 @@ void main() {
       );
       // The v2 bridge's voucher vector: v1's voucher under domain version 2.
       final v = Voucher(to: k1, amount: BigInt.from(1000) * StardustV2.unit, id: List.filled(32, 1), deadline: 1767225600);
-      final domain = Eip712.domainSeparator(name: 'Stardust Bridge', version: '2', chainId: 10143, verifyingContract: token);
-      expect(Eip712.hex0x(Eip712.digest(domain, v.structHash())), '0x53f1c9f7abc760d57bcfdf1650baf8eb284092b8ce0c26ae38b4395c4038e7ca');
+      expect(Eip712.hex0x(StardustV2.voucherDigest(v, 10143, token)), '0x53f1c9f7abc760d57bcfdf1650baf8eb284092b8ce0c26ae38b4395c4038e7ca');
+      expect(Eip712.hex0x(v.digest(10143, token)), isNot('0x53f1c9f7abc760d57bcfdf1650baf8eb284092b8ce0c26ae38b4395c4038e7ca'), reason: 'v1\'s domain is version 1');
     });
 
     test('the calls are encoded as Solidity\'s ABI has them (cast calldata)', () {
