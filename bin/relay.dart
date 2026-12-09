@@ -258,7 +258,6 @@ Future<void> _main(List<String> args) async {
   }
   if (referrals != null) {
     referrals.load();
-    referrals.seen(handles.phoneKeys);
     handles.referral = (id, said) {
       if (said['dir'] == 'referral-claim') {
         final err = referrals.claim(id, '${said['code'] ?? ''}');
@@ -286,8 +285,6 @@ Future<void> _main(List<String> args) async {
       : null;
   if (inviteRewards != null) {
     inviteRewards.load();
-    // Numbers verified before invite rewards were on are seen too: each was a person's already.
-    inviteRewards.seen(handles.phoneKeys);
     invites.onLeft = inviteRewards.left;
     handles.onPhone = (id, phone) => inviteRewards.verified(id, phone);
     handles.fakeInvite = inviteRewards.fake;
@@ -333,6 +330,10 @@ Future<void> _main(List<String> args) async {
   // handles.json is read as the hub starts: the buckets are turned on right after it ([Relay.onLoaded]), before any
   // request is taken, the balances there then bound once.
   void bucketsOn() {
+    // Numbers verified before referrals (or invite rewards) were on are seen: each was a person's already. Only here is
+    // handles.json read; seen before it, none were (found as referrals went live, 2026-12-08).
+    referrals?.seen(handles.phoneKeys);
+    inviteRewards?.seen(handles.phoneKeys);
     if (buckets == null) return;
     buckets
       ..load()
