@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:ghost_relay/referrals.dart';
 import 'package:ghost_relay/stardust_locks.dart';
@@ -177,6 +178,8 @@ Future<void> _main(List<String> args) async {
   // GHOST_HUB_KEEP_HELD=1, under the data folder's held/. Off unless set: it puts sealed packets, and who each is for
   // and from, on this machine's disk for up to a month (README.md, "What it keeps").
   final keepHeld = env['GHOST_HUB_KEEP_HELD'] == '1';
+  // The most in one room for apps that greet a newcomer alone (hub.dart, roomMost): 500 unless set, never under 64.
+  final roomMost = math.max(Hub.maxRoom, int.tryParse(env['GHOST_ROOM_MOST'] ?? '') ?? 500);
   // Hops to other relays (hop.dart): GHOST_HOP=on carries an app's connection on to the relays in GHOST_HOP_TO
   // (satellite.im and gogho.st unless set), so they see this relay's address and not the device's. Off unless set.
   final hostsHop = Hop.fromEnvironment(env);
@@ -192,7 +195,7 @@ Future<void> _main(List<String> args) async {
   // Where this relay is, where its keeper says (GHOST_PLACE, GHOST_PLACE_AT; lib/place.dart): said in the hello, for an
   // app's relay map.
   final place = RelayPlace.fromEnvironment(env);
-  final hub = Hub(verbose: verbose, handles: handles, pushes: pushes, invites: invites, accounts: accounts, words: words, turn: turn, helpers: helpers, federation: federation, names: names, dataDir: data, keepHeld: keepHeld, hops: hostsHop != null, onion: onion, place: place, moves: moves);
+  final hub = Hub(verbose: verbose, handles: handles, pushes: pushes, invites: invites, accounts: accounts, words: words, turn: turn, helpers: helpers, federation: federation, names: names, dataDir: data, keepHeld: keepHeld, roomMost: roomMost, hops: hostsHop != null, onion: onion, place: place, moves: moves);
   // The app in a browser (web_app.dart): the folder `flutter build web` made, where one is named (--web, or
   // GHOST_WEB_DIR); without it there is no /app/. The page and the hub are then one address, as a browser needs.
   final webDir = option('web', env['GHOST_WEB_DIR'] ?? '');
