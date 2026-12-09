@@ -927,8 +927,8 @@ class StardustV2Config {
     this.spendLife = const Duration(minutes: 15),
     this.voucherLife = const Duration(days: 30),
     this.resendAfter = const Duration(minutes: 3),
-    this.claimGas = 300000,
-    this.spendGas = 200000,
+    this.claimGas = 200000,
+    this.spendGas = 150000,
   }) : token = token.toLowerCase(),
        bridge = bridge.toLowerCase();
 
@@ -948,7 +948,9 @@ class StardustV2Config {
   /// waited for before it is sent again.
   final Duration spendLife, voucherLife, resendAfter;
 
-  /// The gas given a claim and a spend or send (Monad bills the whole limit; a claim takes about 125k at most).
+  /// The gas given a claim and a spend or send. Monad bills the whole limit, so they are kept near what is used: a v1
+  /// claim to a new holder took 145,811 on Monad's testnet; a spend or send takes 54–89k on Ethereum's schedule
+  /// (contracts/stardust/README.md), more on Monad's for its cold storage. At 102 gwei, 0.020 and 0.015 MON.
   final int claimGas, spendGas;
 
   late final String payer = Secp256k1.addressOfScalar(payerKey);
