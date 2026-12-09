@@ -326,6 +326,25 @@ void main() {
       expect(chain.receipts.values.toList()..sort(), [0, 1]);
       expect(alarms, isEmpty);
     });
+    test('a voucher kept signed under v1\'s domain (as on 2026-12-09) is signed again under v2\'s, and mints', () async {
+      var v = make();
+      chain.refuseSends = true;
+      v.credit('a', 10, 'x', 'bounty');
+      await v.tick();
+      final file = File('${dir.path}/stardust_v2.json');
+      final j = jsonDecode(file.readAsStringSync()) as Map<String, Object?>;
+      final m = ((j['mints'] as List).single as Map).cast<String, Object?>();
+      final kept = Voucher(to: m['to'] as String, amount: StardustV2.unit * BigInt.from(10), id: Eip712.unhex(m['id'] as String), deadline: m['deadline'] as int);
+      m['sig'] = Eip712.hex0x(Secp256k1.signDigest(signerKey, kept.digest(10143, bridge)));
+      file.writeAsStringSync(jsonEncode(j));
+      v = make();
+      chain.refuseSends = false;
+      now = now.add(const Duration(minutes: 2));
+      await settle(v);
+      expect(chain.balances[alice], BigInt.from(10) * StardustV2.unit);
+      expect(chain.receipts.values, [1]);
+      expect(alarms, isEmpty);
+    });
   });
 
   group('moving what was kept, as a wallet links', () {
