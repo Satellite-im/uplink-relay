@@ -1824,6 +1824,8 @@ class Federation {
         final a = rec is Map && rec['a'] is String ? rec['a'] as String : null;
         final took = _takeRecord(rec, from: id, byOwner: true);
         if (took == 'kept' || took == 'held') {
+          // Its own, where the box holds this relay's usernames: given there too (_giveToDirectory).
+          if (a == id) _giveToDirectory(a!);
           final n = a == null ? null : homes.of(a)?.n;
           tell(n == null ? {'dir': 'home', 'a': ?a, 'ok': false, 'err': 'bad'} : {'dir': 'home', 'a': a, 'ok': true, 'n': n});
         } else {
@@ -1837,6 +1839,20 @@ class Federation {
         tell({'dir': 'home?', 'a': a, if (rec == null) 'none': true else 'rec': rec.toJson()});
       case 'whois':
         _whoisFromApp(id, said, tell, place);
+    }
+  }
+
+  /// Gives [a]'s own record, held here, to the relay that holds this one's usernames ([FedConfig.dirVia]) over the link
+  /// kept with it, once for each record (an app gives its own at every sign-in). Found in the app's live end-to-end run
+  /// (2026-12-10): with the rooms on the box (GHOST_ROOM_HOME) a claim goes there over the guest connection, never with
+  /// the record passDir sends, so the box held the username of someone new on Frankfurt and not where they live; New
+  /// Jersey, asking the box, got their id and no record, and kept the friend request for someone who never connects
+  /// there. Held by the box, it is said with every whois, and the relay asking keeps it and routes by it.
+  void _giveToDirectory(String a) {
+    final url = config.dirVia;
+    if (url.isEmpty || _stopped || _isSelfUrl(url)) return;
+    for (final l in _links.reversed) {
+      if (l.socket.isOpen && l.url == url) return _give(l, a);
     }
   }
 
