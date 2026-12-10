@@ -319,7 +319,10 @@ Future<void> _main(List<String> args) async {
           // alarm then pauses the contract itself, not only the bridge here.
           guardian: StardustGuardian.from(env, chainId: stardustConfig.chainId, bridge: stardustConfig.bridge, rpc: stardustConfig.rpc),
         );
-  if (stardust != null) hub.onSettled.add(stardust.moved);
+  if (stardust != null) {
+    hub.onSettled.add(stardust.moved);
+    stardust.soulsSaid = handles.soulsSaid;
+  }
   // What the app asks of others, passed on so they see this relay's address and not the device's: usage events to
   // PostHog (usage_pass.dart; GHOST_USAGE=off for none, GHOST_USAGE_HOST, GHOST_USAGE_KEYS) and a wallet's questions
   // to a chain's public servers (chain_pass.dart; GHOST_CHAIN=off for none, GHOST_CHAIN_HOSTS).
