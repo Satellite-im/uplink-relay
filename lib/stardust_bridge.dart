@@ -103,7 +103,7 @@ class StardustBridge {
   /// `POST /stardust/souls`. Each relay counts Stardust apart, and an app on another of Uplink's relays (the nearest,
   /// since 0.13.26) asks Uplink's own for it here (Matt, 2026-12-10: "my desktop account says 50 stardust, while the
   /// phone app is reporting 0"). Null: the route is off.
-  Map<String, Object?> Function(String id)? soulsSaid;
+  Future<Map<String, Object?>> Function(String id)? soulsSaid;
   final DateTime Function() _now;
   final Random _random;
 
@@ -742,7 +742,7 @@ class StardustBridge {
     if ((segments[1] == 'wallet' || segments[1] == 'code') && sinceOf(asker) == null) return refuse(HttpStatus.forbidden, 'no_name');
     if ((segments[1] == 'withdraw' || segments[1] == 'code') && v2Info != null) return refuse(HttpStatus.gone, 'chain_only');
     if (segments[1] == 'souls') {
-      final said = soulsSaid?.call(asker);
+      final said = await soulsSaid?.call(asker);
       if (said == null) return refuse(HttpStatus.notFound, 'off');
       return answer(HttpStatus.ok, {...said, 'ok': true});
     }

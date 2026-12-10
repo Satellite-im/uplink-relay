@@ -584,7 +584,7 @@ void main() {
         // The souls message, asked over HTTP by an app on another of Uplink's relays: off until handles says it.
         final (s4, off) = await post('/stardust/souls', {}, me);
         expect((s4, off['error']), (404, 'off'));
-        bridge.soulsSaid = (id) => {'n': id == me.id ? 62122 : 0, 'special': ['alpha']};
+        bridge.soulsSaid = (id) async => {'n': id == me.id ? 62122 : 0, 'special': ['alpha']};
         final (s5, souls) = await post('/stardust/souls', {}, me);
         expect((s5, souls['ok'], souls['n'], (souls['special'] as List).join()), (200, true, 62122, 'alpha'));
         final (s6, other) = await post('/stardust/souls', {}, _Key(2));

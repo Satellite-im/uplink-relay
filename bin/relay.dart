@@ -321,7 +321,11 @@ Future<void> _main(List<String> args) async {
         );
   if (stardust != null) {
     hub.onSettled.add(stardust.moved);
-    stardust.soulsSaid = handles.soulsSaid;
+    // The wallet's balance read first where none is known yet, as there is no websocket to tell it to later.
+    stardust.soulsSaid = (id) async {
+      await handles.chainLedger?.fresh(id);
+      return handles.soulsSaid(id);
+    };
   }
   // What the app asks of others, passed on so they see this relay's address and not the device's: usage events to
   // PostHog (usage_pass.dart; GHOST_USAGE=off for none, GHOST_USAGE_HOST, GHOST_USAGE_KEYS) and a wallet's questions
