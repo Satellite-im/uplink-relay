@@ -132,4 +132,36 @@ void main() {
     }
     expect(maya.frames.last, handed(sam.id, [1, 2, 3]), reason: 'reached her on her relay');
   });
+
+  // Found in the same run, once the record reached the box: Frankfurt's friend, accepting the request, checked the
+  // username with the relay it came from (Buddies._lookUpWhy asks a name on another relay of that relay), and New Jersey,
+  // whose usernames are held on the box, said nobody has it. A relay whose usernames the box holds asks the box.
+  test('a username asked of a near relay, by another relay or its own people, is answered from the box', () async {
+    const otherUrl = 'wss://other.test/hub';
+    final net = FakeNet();
+    final home = TestRelay(net, 'home.test', seed: 1, keep: [homeUrl, nearUrl, otherUrl], dirFor: [nearUrl, otherUrl]);
+    final near = TestRelay(net, 'near.test', seed: 2, keep: [homeUrl, nearUrl, otherUrl], roomHome: homeUrl, dirVia: homeUrl);
+    final other = TestRelay(net, 'other.test', seed: 3, keep: [homeUrl, nearUrl, otherUrl], roomHome: homeUrl, dirVia: homeUrl);
+    await net.pass(const Duration(seconds: 1));
+    await net.settle();
+    expect([near.fed.roomsAway, other.fed.roomsAway, home.fed.roomsAway], [true, true, false]);
+
+    final maya = Install(), sam = Install();
+    await maya.signIn(near);
+    await maya.giveHome(near);
+    await sam.signIn(other);
+    await sam.giveHome(other);
+    expect(await ask(net, maya, {'dir': 'claim', 'name': 'maya'}), containsPair('ok', true));
+    await net.settle();
+
+    // Sam, on the other near relay, asks hers by name: passed relay to relay, and from there to the box.
+    final found = await ask(net, sam, {'dir': 'whois', 'name': 'maya', 'at': 'near.test'});
+    expect([found['id'], found['at'], (found['home'] as Map?)?['a']], [maya.id, 'near.test', maya.id], reason: 'her id and record, by way of her relay');
+    // Nobody holds another name, on the box or anywhere.
+    final none = await ask(net, sam, {'dir': 'whois', 'name': 'nobodyhere', 'at': 'near.test'});
+    expect([none['none'], none['why']], [true, null]);
+    // Maya asks her own relay by its host: the box's answer too.
+    final own = await ask(net, maya, {'dir': 'whois', 'name': 'maya', 'at': 'near.test'});
+    expect([own['id'], own['here']], [maya.id, true]);
+  });
 }

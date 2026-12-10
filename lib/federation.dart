@@ -1919,6 +1919,11 @@ class Federation {
     Map<String, Object?> none([Object? why]) => {'dir': 'whois', 'name': name is String ? Handles.tidyName(name) : name, 'at': at, 'none': true, if (_whys.contains(why)) 'why': why};
     final url = at is String ? hubAt(at) : null;
     if (name is! String || !Handles.goodName(name) || url == null) return tell(none());
+    // This relay itself, whose usernames are held by the one directory: asked of the directory, under this install's
+    // limit there, and answered with what was asked.
+    if (_isSelfUrl(url) && _dirAway) {
+      return passDir(asker, {'dir': 'whois', 'name': name}, (m) => tell(m['dir'] == 'whois' ? {...m, 'at': at, 'here': true} : (m['dir'] == 'err' ? {...m, 'at': at} : m)), place: place);
+    }
     // This relay itself: an ordinary lookup, under its own limit, answered with what was asked.
     if (_isSelfUrl(url)) {
       final h = _handles;
@@ -3180,8 +3185,14 @@ class Federation {
           // It asks who has a username here.
           if (q is! int) return;
           if (!_meter(who).lookups.take(_now(), const Duration(hours: 1), config.lookupsAnHour)) return _tell(link, {'fed': 'whois', 'q': q, 'none': true, 'why': 'busy'});
-          final found = _handles?.holder(m['name'] as String);
           link.used = _now();
+          // This relay's usernames are held by the one directory: asked of it, and its answer given as this relay's.
+          if (_dirAway) {
+            return _askDirectory(m['name'] as String, (a) {
+              _tell(link, a['none'] == true ? {'fed': 'whois', 'q': q, 'none': true, if (_whys.contains(a['why'])) 'why': a['why']} : {'fed': 'whois', 'q': q, 'id': a['id'], 'key': a['key'], 'home': ?a['home']});
+            });
+          }
+          final found = _handles?.holder(m['name'] as String);
           _tell(link, found == null ? {'fed': 'whois', 'q': q, 'none': true} : {'fed': 'whois', 'q': q, 'id': found.id, 'key': found.key, 'home': ?homes.of(found.id)?.toJson()});
         } else {
           // It answers one this relay asked: only on a link this relay dialled, as it was asked.
@@ -3211,6 +3222,60 @@ class Federation {
   /// How long a holder the directory named is remembered here, to answer `whois` with while it can't be reached.
   static const dirRemembered = Duration(hours: 1);
   final Map<String, ({Map<String, Object?> answer, DateTime at})> _dirSeen = {};
+
+  /// Whether this relay's usernames are held by the one directory, elsewhere ([FedConfig.dirVia]).
+  bool get _dirAway => on && config.dirVia.isNotEmpty && !_isSelfUrl(config.dirVia);
+
+  /// Asks the one directory, relay to relay, who holds [name] there (found in the app's live end-to-end run,
+  /// 2026-12-10: Frankfurt asking New Jersey of a username claimed on New Jersey was told nobody has it, New Jersey's
+  /// usernames being held on the box): [done] with `{id, key, home?}` (the record, where the directory gave one that is
+  /// theirs, kept here too) or `{none: true, why?}`. A holder the directory named in the last [dirRemembered] answers
+  /// while it can't be reached.
+  void _askDirectory(String name, void Function(Map<String, Object?>) done) {
+    final tidy = Handles.goodName(name) ? Handles.tidyName(name) : null;
+    if (tidy == null) return done({'none': true});
+    void down() {
+      final seen = _dirSeen[tidy];
+      if (seen != null && _now().difference(seen.at) < dirRemembered && seen.answer['id'] is String) {
+        return done({'id': seen.answer['id'], 'key': seen.answer['key'], 'home': ?homes.of(seen.answer['id'] as String)?.toJson()});
+      }
+      done({'none': true, 'why': 'down'});
+    }
+
+    final url = config.dirVia;
+    if (_stopped || _deadNow(url)) return down();
+    var peer = _peers['u:$url'];
+    if (peer == null) {
+      peer = _peerAt(url);
+      if (peer == null) return down();
+    }
+    if (_refusedNow(peer) || peer.asks.length >= asksWaiting) return down();
+    peer.asks.add(_Ask(tidy, _now(), (m) {
+      final id = m['id'], key = m['key'];
+      if (m['none'] == true || id is! String || key is! String) return m['why'] == 'down' ? down() : done({'none': true, 'why': ?m['why']});
+      // Nothing is taken on the directory's say-so but which key holds the name: it must be a key, and the name its.
+      try {
+        final k = base64Decode(key);
+        if (!P256.isKey(k) || Hub.nameOf(k) != id) return done({'none': true});
+      } catch (_) {
+        return done({'none': true});
+      }
+      Map<String, Object>? home;
+      final rec = m['home'];
+      if (rec is Map && rec['a'] == id && rec['k'] == key) {
+        final took = _takeRecord(rec, from: 'relay:u:$url', perHour: checksAnHour * 10);
+        if (took == 'kept' || took == 'held') home = homes.of(id)?.toJson();
+      }
+      final out = <String, Object?>{'dir': 'whois', 'name': tidy, 'id': id, 'key': key, 'home': ?home};
+      _dirSeen[tidy] = (answer: out, at: _now());
+      while (_dirSeen.length > 5000) {
+        _dirSeen.remove(_dirSeen.keys.first);
+      }
+      done({'id': id, 'key': key, 'home': ?home});
+    }));
+    peer.lastUsed = _now();
+    _pump(peer);
+  }
 
   /// Whether what an app said goes to the one directory: this relay's usernames are held there, and it is one of
   /// [dirMessages] (a `whois` with `at` asks a relay by name, as before: [takes]).
