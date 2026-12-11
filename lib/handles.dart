@@ -1,3 +1,4 @@
+import 'automod/automod.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -1017,6 +1018,11 @@ class Handles {
     return RegExp(r'^[a-z0-9][a-z0-9._]{2,19}$').hasMatch(n) && !n.contains('..') && !reserved.contains(n);
   }
 
+  /// Whether [name] may be claimed: no slur, hate or the like in it, as the automod reads names (lib/automod/, the same
+  /// file as the app's lib/automod/ and the SDK's dart/lib/src/automod.dart; Matt, 2026-12-11: "prevent hate speech,
+  /// racism, bad usernames").
+  static bool fitName(String name) => automodCheckName(tidyName(name)).ok;
+
   /// Usernames nobody may claim: ones that would read as the service or its staff, and a few words with a meaning of
   /// their own (everyone, here, null).
   static const reserved = {'admin', 'administrator', 'uplink', 'ghost', 'ghostmessaging', 'ghost_messaging', 'support', 'help', 'official', 'staff', 'moderator', 'mod', 'system', 'root', 'security', 'team', 'everyone', 'here', 'null', 'undefined'};
@@ -1371,6 +1377,9 @@ class Handles {
           // Takes a username for this install, giving up the one it had; refused as taken where another holds it.
           final name = said['name'];
           if (name is! String || !goodName(name)) return err('A username is 3 to 20 letters, numbers, dots or underscores.');
+          // One with a slur or hate in it (the automod's name check): refused as it is claimed. Names held already
+          // still answer for their holders, so goodName is left as it was.
+          if (!fitName(name)) return tell({'dir': 'claim', 'name': tidyName(name), 'ok': false, 'err': 'unfit'});
           final key = _keys[id] ?? givenKey;
           if (key == null) return err('Connect again, then try.');
           final k = nameKey(name);
