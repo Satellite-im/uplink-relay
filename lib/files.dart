@@ -6,6 +6,7 @@ import 'dart:typed_data';
 
 import 'circle_relays.dart';
 import 'files_roster.dart';
+import 'hub.dart';
 import 'p256.dart';
 import 'sha256.dart';
 import 'traffic.dart';
@@ -123,11 +124,12 @@ class Files {
   /// Bytes held (files and lists), and promised to blobs still being written, across every space.
   int get used => _used;
 
-  /// The address a request came from: what Caddy, the one proxy in front, says it was; else the connection's own.
-  static String addressOf(HttpRequest r) {
-    final said = r.headers.value('x-forwarded-for')?.split(',').first.trim();
-    return said != null && said.isNotEmpty ? said : (r.connectionInfo?.remoteAddress.address ?? '');
-  }
+  /// The address a request is counted by: as the hub counts a connection ([Hub.clientOf], [Hub.placeOf]). Where it came
+  /// through a proxy on this machine or its private network (Caddy, in front), the last address in `X-Forwarded-For`,
+  /// the one that proxy saw: anything before it is what the asker wrote, and taking the first let each request name a
+  /// new address of its own and pass every limit by address (audit of 2026-12-11, M7). Else the connection's own
+  /// address, whatever its headers say. An IPv6 address counts by its first 48 bits.
+  static String addressOf(HttpRequest r) => Hub.placeOf(Hub.clientOf(r.connectionInfo?.remoteAddress, r.headers['x-forwarded-for']?.last));
 
   /// Unfinished bytes promised to blobs whose room was asked for from [ip].
   int _promisedTo(String ip) {

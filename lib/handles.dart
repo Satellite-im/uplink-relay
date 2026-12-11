@@ -1129,8 +1129,15 @@ class Handles {
           }
         }
       }
-    } catch (_) {
-      // A file that cannot be read is started again from nothing rather than stopping the relay.
+    } catch (e) {
+      // A file that cannot be read is started again from nothing rather than stopping the relay. What was there is
+      // set aside first, not written over at the next save: it held every username, soul and verified number (audit
+      // of 2026-12-11, L22).
+      try {
+        final aside = '${file!.path}.unreadable-${_now().millisecondsSinceEpoch}';
+        file.copySync(aside);
+        stderr.writeln('handles.json could not be read ($e): started from nothing, and what was there is kept as $aside.');
+      } catch (_) {}
     }
     if (_secret.length != 64) _secret = hexOf([for (var i = 0; i < 32; i++) _random.nextInt(256)]);
     for (final e in _links.entries) {
@@ -1389,7 +1396,13 @@ class Handles {
           if (before != null && before != k) {
             final why = await _chainRelease(id, before, key, said['chain']);
             if (why != null) return tell({'dir': 'claim', 'name': tidyName(name), 'ok': false, 'err': why});
-            _names.remove(before);
+            // Looked at again, the chain having been waited for: another may have claimed the name meanwhile (two
+            // claims of one free name both went through, and the one written over kept a hold that later deleted the
+            // name from whoever claimed it next: audit of 2026-12-11, M16).
+            final now = _names[k];
+            if (now != null && now['id'] != id) return tell({'dir': 'claim', 'name': tidyName(name), 'ok': false, 'err': 'taken'});
+            // The name given up goes only where it is still this install's.
+            if (_names[before]?['id'] == id) _names.remove(before);
           }
           // Claiming the name it holds again (a profile saved again) keeps the day it was first claimed: the
           // Marketplace's week from it can't be started over by accident (market.dart, claimedOn).
@@ -1421,8 +1434,11 @@ class Handles {
           final k = _nameOf.remove(id);
           if (k != null) {
             _remember(id, k);
-            _names.remove(k);
-            _shown.remove(k);
+            // Only where it is still this install's (audit of 2026-12-11, M16).
+            if (_names[k]?['id'] == id) {
+              _names.remove(k);
+              _shown.remove(k);
+            }
           }
           _changed();
           tell({'dir': 'released'});

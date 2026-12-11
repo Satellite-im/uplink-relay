@@ -2200,10 +2200,13 @@ class Federation {
     return seen != null && seen.key == key && _now().difference(seen.at) < believedFor;
   }
 
-  /// Makes room for one more link: at the most, the one used longest ago that nothing is waiting on goes.
+  /// Makes room for one more link: at the most, the one used longest ago that nothing is waiting on goes. Never one
+  /// to a relay this one keeps linked ([FedConfig.keep], the rooms' relay among them): strangers with nothing but a
+  /// key each could otherwise fill the table and have those let go, and everyone in a room closed with them (audit of
+  /// 2026-12-11, M4).
   bool _room() {
     if (_links.length < maxLinks) return true;
-    final idle = _links.where((l) => l.flying.isEmpty && l.asked.isEmpty && !l.isVia).toList()..sort((a, b) => a.used.compareTo(b.used));
+    final idle = _links.where((l) => l.flying.isEmpty && l.asked.isEmpty && !l.isVia && !_kept(l)).toList()..sort((a, b) => a.used.compareTo(b.used));
     if (idle.isEmpty) return false;
     idle.first.socket.close(1000, 'room');
     _lost(idle.first);
@@ -2378,8 +2381,12 @@ class Federation {
     _hellosOut.remove(hello);
     _believe(url, base64Encode(hello.key!));
     _remember(_linkedOnce, url, _now(), 4096);
-    final made = hello.link = _Link(hello.socket, hello.id!, hello.key!, url, _now(), outbound: true, isVia: url == config.via)..circleStays = m['stay'] == true && m['standing'] == 'circle';
-    if (_sharesPublic) _heardPublic(made, m);
+    // Standing is believed only of a relay it was asked of (the one it is reached through, or one it keeps linked):
+    // any other relay this one happened to dial could say it too, be shown every grant, and withdraw them (audit of
+    // 2026-12-11, M8). The same for what it says of sharing with everyone.
+    final askedOf = url == config.via || config.keep.contains(url);
+    final made = hello.link = _Link(hello.socket, hello.id!, hello.key!, url, _now(), outbound: true, isVia: url == config.via)..circleStays = askedOf && config.publicHub.isEmpty && _circle && m['stay'] == true && m['standing'] == 'circle';
+    if (_sharesPublic && askedOf) _heardPublic(made, m);
     _links.add(made);
     // Grants that did not fit in the hello follow it.
     if (made.circleStays && hello.grantsSent < _ownGrants.length) _tell(made, {'t': 'grants', 'grants': _ownGrants});
