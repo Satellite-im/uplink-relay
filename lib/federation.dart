@@ -2292,7 +2292,7 @@ class Federation {
   /// is on (`{"dir": "move"}`, hub.dart), which says it on as before; it goes with their home record wherever that is
   /// given ([_takeRecord]); and a relay of theirs says it to each relay as it links with it.
   void tellMove(MoveEntry e) {
-    if (_movesQuiet || _strangerMoves.contains(e.o)) return;
+    if (_movesQuiet || e.far || _strangerMoves.contains(e.o)) return;
     final said = {'fed': 'move', 'entry': e.toJson()..remove('holder')};
     for (final l in _links) {
       _tell(l, said);
@@ -3129,7 +3129,7 @@ class Federation {
         // What a relay that isn't kept says is never said on ([tellMove]): not now, as the hub hears of it, nor later.
         _movesQuiet = !trusted;
         try {
-          _moves?.merge(entry, trusted: trusted, authority: trusted && config.roomHome.isNotEmpty && link.url == config.roomHome);
+          _moves?.merge(entry, trusted: trusted, authority: trusted && config.roomHome.isNotEmpty && link.url == config.roomHome, from: who);
         } finally {
           _movesQuiet = false;
         }
