@@ -362,11 +362,23 @@ class Accounts {
   /// them there by using up the day's accounts. One at a time, no bigger than the old one but for a little, and held
   /// with it (`over`: the old one's address) until its `acct-move` ends the old one; one made so makes none itself
   /// until then.
-  bool _mayStartOver(String id, int size) {
+  ///
+  /// Only an account [startsOverAfter] old may, and all those waiting are [growthADay] at most: else made-up accounts,
+  /// each making one more, doubled what is kept in a moment, and left nobody here room to save.
+  bool _mayStartOver(String id, int size, DateTime now) {
     final old = _byId[id], a = _accounts[old];
     if (old == null || a == null || a['over'] != null || size > _sizeOf(a) + alwaysGrows || _bytes + size > maxBytesAtAll) return false;
-    return !_accounts.values.any((x) => x['over'] == old);
+    if ('${a['at'] ?? ''}'.compareTo(now.toUtc().subtract(startsOverAfter).toIso8601String().substring(0, 10)) > 0) return false;
+    var waiting = size;
+    for (final x in _accounts.values) {
+      if (x['over'] == null) continue;
+      if (x['over'] == old) return false;
+      waiting += _sizeOf(x);
+    }
+    return waiting <= growthADay;
   }
+
+  static const startsOverAfter = Duration(days: 7);
 
   static bool _sameKilobyte(int was, int size) => (was + 1023) >> 10 == (size + 1023) >> 10;
 
@@ -927,7 +939,7 @@ class Accounts {
           // someone here already who is starting over.
           final full = had == null ? _fullForNew(grows, now) : null;
           final share = full == null && (_mayPut(place, grows, had == null, now) || (had != null && _sameKilobyte(_sizeOf(had), _sizeOf(record))));
-          final over = had == null && !share && _mayStartOver(id, grows);
+          final over = had == null && !share && _mayStartOver(id, grows, now);
           if (over) {
             record['over'] = _byId[id];
           } else if (full != null) {

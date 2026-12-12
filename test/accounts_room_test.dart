@@ -163,6 +163,9 @@ void main() {
     expect(await put(me, 9000), isNull);
     expect(await put(_Who(), 1200), isNull);
     expect(await put(_Who(), 1200), noMore);
+    expect(await say(me.id, next.put(9000, clock, by: me.id)), noMore, reason: 'made today: made-up ones would each make one more');
+    clock = clock.add(Accounts.startsOverAfter);
+    expect([await put(_Who(), 1200), await put(_Who(), 1200), await put(_Who(), 1200)], [null, null, noMore]);
     // As the app does it: the new account first, over the old identity's connection, and the move after.
     expect(await say(me.id, other.put(11000, clock, by: me.id)), noMore, reason: 'no bigger than the old one, but for a little');
     expect(await say(me.id, next.put(9500, clock, by: me.id)), isNull);
@@ -178,7 +181,10 @@ void main() {
     expect(await say(next.id, me.moveTo(next, clock)), isNull);
     expect(accounts.accountOf(me.id), isNull);
     expect(accounts.accountOf(next.id), next.address.toLowerCase());
-    // Moved: it is an account like any, and may start over in its turn; nobody else may.
+    // Moved: it is an account like any, and may start over in its turn, a week on; nobody else may.
+    expect(await say(next.id, third.put(9000, clock, by: next.id)), noMore);
+    clock = clock.add(Accounts.startsOverAfter);
+    expect([for (var i = 0; i < 4; i++) await put(_Who(), 1200)], [null, null, null, noMore]);
     expect(await say(next.id, third.put(9000, clock, by: next.id)), isNull);
     expect(await put(fourth, 1200), noMore);
 
@@ -188,6 +194,7 @@ void main() {
     accounts = open();
     final own = _Who(), owns = _Who();
     expect(await say(own.id, own.put(5000, clock)), isNull);
+    clock = clock.add(Accounts.startsOverAfter);
     String? refused;
     while (refused == null) {
       final w = _Who();
@@ -195,6 +202,25 @@ void main() {
     }
     expect(refused, share);
     expect(await say(own.id, owns.put(5000, clock, by: own.id)), isNull);
+  });
+
+  test('made-up accounts each starting over take no more than their share, and leave those here room to save', () async {
+    accounts = Accounts(dataDir: dir, handles: Handles()..load(), now: () => clock, megabytes: 1)..load();
+    final mine = _Who(), next = _Who(), made = <_Who>[];
+    expect(await put(mine, 9000), isNull);
+    for (;;) {
+      final w = _Who();
+      if (await put(w, 60000) != null) break;
+      made.add(w);
+    }
+    clock = clock.add(Accounts.startsOverAfter);
+    final before = accounts.bytesKept;
+    for (final w in made) {
+      await say(w.id, _Who().put(60000, clock, by: w.id));
+    }
+    expect(accounts.bytesKept - before, inInclusiveRange(1, accounts.growthADay));
+    expect(await put(mine, 12000), isNull);
+    expect(await say(mine.id, next.put(9000, clock, by: mine.id)), isNull);
   });
 
   test('what is kept of devices taken off counts as growth: the day\'s, and the place\'s', () async {

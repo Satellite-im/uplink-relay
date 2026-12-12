@@ -538,7 +538,9 @@ these far.
 When someone is turned away the log says so once a day for each limit, with the setting to raise. Accounts made up to
 fill it use the same room as anyone's, so made day after day they reach the total, and then nobody new gets in until
 the relay's keeper removes them or raises it. Those with an account still sign in whatever is full, save what stays
-within the same kilobyte, and can start over with new keys while there is any room at all.
+within the same kilobyte, and can start over with new keys. While no new accounts are taken, starting over needs an
+account at least seven days old (one that has just started over counts as new), and all those doing it at once may take
+a quarter of `GHOST_ACCT_MB` together.
 
 **The hub's packets for people who are away**, and what a room keeps for whoever joins later (a space's words,
 deletions, roster and reactions), are held in memory, and a restart loses them, unless the relay's keeper sets
