@@ -107,6 +107,8 @@ void main() {
   });
 
   test('tool/deploy-relay.mjs knows every name, and tool/deploy-site.mjs passes /market to the relay from every site', () {
+    // In a clone of the relay alone the app's files aren't there (audit of 2026-12-11, L30).
+    if (!File('../tool/deploy-relay.mjs').existsSync() || !File('../tool/deploy-site.mjs').existsSync()) return markTestSkipped("needs the app's repository beside this one (../tool/deploy-relay.mjs, ../tool/deploy-site.mjs)");
     final known = File('../tool/deploy-relay.mjs').readAsStringSync();
     for (final n in MarketConfig.names) {
       expect(known, contains('$n:'), reason: n);
