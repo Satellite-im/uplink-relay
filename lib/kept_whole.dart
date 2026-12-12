@@ -179,16 +179,50 @@ class PhoneKey {
   static List<int> _bytes(String hex) => [for (var i = 0; i < hex.length; i += 2) int.parse(hex.substring(i, i + 2), radix: 16)];
 
   /// [hash] (64 hex digits) as it is kept; anything else is given back as it is.
-  String seal(String hash) {
+  ///
+  /// With [cache] it is remembered (the small files, written many times): the longest remembered goes as one more
+  /// comes past [remembered], one at a time. handles.json remembers its own, as many as it holds.
+  String seal(String hash, {bool cache = true}) {
     if (!_hex64.hasMatch(hash)) return hash;
+    if (!cache) return _seal(hash);
     final had = _sealed[hash];
     if (had != null) return had;
-    if (_sealed.length >= 200000) _sealed.clear();
+    if (_sealed.length >= remembered) _sealed.remove(_sealed.keys.first);
     return _sealed[hash] = _seal(hash);
   }
 
-  // What each hash is kept as, worked out once (each is eight SHA-256s, and a file is written many times).
+  static const remembered = 200000;
+
+  // What each hash is kept as, worked out once (each is eight SHA-256s), in the order first asked for.
   final Map<String, String> _sealed = {};
+
+  /// How long a file as it was before the key (`<file>.before-phone-key`) is kept: it holds the bare hashes the key
+  /// is there to hide. After that the way back is `phone-key.off` alone ([off]), which loses nothing.
+  static const copiesKept = Duration(days: 14);
+
+  /// A copy of [file] as it was, beside it, owner-only, where there is none: dated now, whatever the file's own date.
+  static void setAside(File file) {
+    final before = File('${file.path}.before-phone-key');
+    if (before.existsSync()) return;
+    file.copySync(before.path);
+    KeptWhole.ownerOnly(before.path);
+    before.setLastModifiedSync(DateTime.now());
+  }
+
+  /// Deletes the copies in [dir] made more than [copiesKept] before [now], each said on stderr; how many went.
+  static int forgetOldCopies(Directory dir, DateTime now) {
+    var gone = 0;
+    try {
+      for (final f in dir.listSync(followLinks: false)) {
+        if (f is! File || !f.path.endsWith('.before-phone-key')) continue;
+        if (now.difference(f.lastModifiedSync()) < copiesKept) continue;
+        f.deleteSync();
+        gone++;
+        stderr.writeln('relay: ${f.path} (the file as it was before the phone key, with bare hashes in it) is ${copiesKept.inDays} days old and deleted; phone-key.off is the way back from now.');
+      }
+    } catch (_) {}
+    return gone;
+  }
 
   String _seal(String hash) {
     final b = _bytes(hash);
@@ -252,11 +286,7 @@ class PhoneKept {
     if (!PhoneKey.off(dir) && PhoneKey.of(dir, make: true) != null) {
       rewrite = true;
       try {
-        final before = File('${file.path}.before-phone-key');
-        if (!before.existsSync()) {
-          file.copySync(before.path);
-          KeptWhole.ownerOnly(before.path);
-        }
+        PhoneKey.setAside(file);
       } catch (_) {}
     }
     return null;

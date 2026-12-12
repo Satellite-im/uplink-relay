@@ -948,9 +948,9 @@ class Handles {
   final Map<String, List<DateTime>> _textedFrom = {};
 
   /// Codes to numbers being verified that one place may ask for, in an hour and in a day: more than an identity's
-  /// ([textsAnHour], [textsADay]), since a household or an office is one place, and a tenth of the relay's day.
-  static const textsAnHourAPlace = 5;
-  static const textsADayAPlace = 20;
+  /// ([textsAnHour], [textsADay]), since an office or a carrier's address is one place, and a fifth of the relay's day.
+  static const textsAnHourAPlace = 10;
+  static const textsADayAPlace = 40;
 
   /// Whether [place] says where a connection is from: not empty, and not a linked relay's name alone (`…|`).
   static bool _placed(String place) => place.isNotEmpty && !place.endsWith('|');
@@ -1181,17 +1181,21 @@ class Handles {
           }
           if (mine.isNotEmpty) _links[id as String] = mine;
         });
-        if (plainNumbers && pk != null) {
-          final before = File('${file.path}.before-phone-key');
-          if (!before.existsSync()) {
-            file.copySync(before.path);
-            KeptWhole.ownerOnly(before.path);
-          }
+        // The hashes installs watch for, and those waiting to be told of, are numbers' hashes as much as a verified
+        // one's (contacts' numbers): kept the same way.
+        Iterable<String> opened(Object? keys) => [for (final k in (keys as List).cast<String>()) sealed && pk != null ? pk.open(k) : k];
+        if (sealed && pk == null) {
+          _lostWatch = all['watch'];
+          _lostPending = all['pending'];
+        } else {
+          (all['watch'] as Map? ?? const {}).forEach((id, keys) => _watch[id as String] = opened(keys).toSet());
+          (all['pending'] as Map? ?? const {}).forEach((id, keys) => _pending[id as String] = opened(keys).toList());
+        }
+        if (!sealed && pk != null && (plainNumbers || _watch.isNotEmpty || _pending.isNotEmpty)) {
+          PhoneKey.setAside(file);
           _rekeyed = true;
         }
         _listed.addAll((all['listed'] as List? ?? const []).cast<String>());
-        (all['watch'] as Map? ?? const {}).forEach((id, keys) => _watch[id as String] = (keys as List).cast<String>().toSet());
-        (all['pending'] as Map? ?? const {}).forEach((id, keys) => _pending[id as String] = (keys as List).cast<String>().toList());
         (all['names'] as Map? ?? const {}).forEach((k, v) => _names[k as String] = (v as Map).cast<String, String>());
         (all['kept'] as Map? ?? const {}).forEach((id, blob) => _kept[id as String] = blob as String);
         (all['curl'] as Map? ?? const {}).forEach((id, blob) => _curl[id as String] = blob as String);
@@ -1234,6 +1238,10 @@ class Handles {
     }
     if (_secret.length != 64) _secret = hexOf([for (var i = 0; i < 32; i++) _random.nextInt(256)]);
     _keptBytes = _kept.values.fold(0, (n, b) => n + b.length) + _curl.values.fold(0, (n, b) => n + b.length);
+    if (dataDir != null) {
+      _copiesLooked = _now();
+      PhoneKey.forgetOldCopies(dataDir!, _now());
+    }
     // Numbers read plain are written under the key at once, so the plain file is gone from now; or, where the keeper
     // asked for them plain again ([PhoneKey.off]), written plain at once.
     if (_rekeyed) {
@@ -1268,13 +1276,41 @@ class Handles {
   bool _phoneKeyLost = false;
   final Map<String, Map<String, String>> _lostNumbers = {};
   bool _rekeyed = false;
+  DateTime? _copiesLooked;
 
   /// Whether verified numbers can't be read just now (the phone key's file is gone).
   bool get phoneKeyLost => _phoneKeyLost;
 
-  // A hash as it is kept, by the hash: made once (each is a handful of HMACs).
-  final Map<String, String> _sealedOf = {};
-  String _seal(PhoneKey pk, String hash) => _sealedOf[hash] ??= pk.seal(hash);
+  /// The watch and pending lists of a file kept under a key that isn't there, as the file has them: written back
+  /// untouched, and what installs ask to watch meanwhile is not kept (each says its list again as it connects).
+  Object? _lostWatch, _lostPending;
+
+  // A hash as it is kept, by the hash: made once (each is a handful of HMACs). As many as the file holds: each write
+  // carries over those it used and lets go of the rest, so it is never more and never worked out twice.
+  Map<String, String> _sealedOf = {}, _sealedNext = {};
+  String _seal(PhoneKey pk, String hash) => _sealedNext[hash] ??= _sealedOf[hash] ?? pk.seal(hash, cache: false);
+
+  /// [who] ([whoOf], [establishedPerson]) as it may be kept in a file: a number's `phone|<hash>` with the hash under
+  /// the phone key, anything else as it is. The same every time, so what only compares and keeps it can use it in
+  /// place of the bare one.
+  String keptWho(String who) {
+    final dir = dataDir;
+    if (dir == null || !who.startsWith('phone|') || PhoneKey.off(dir)) return who;
+    final pk = _phoneKey ??= _phoneKeyLost ? null : PhoneKey.of(dir, make: true, random: _random);
+    return pk?.sealWho(who) ?? who;
+  }
+
+  /// [whoOf], for keeping ([keptWho]): for what counts by someone and writes it down (the market, the bridge).
+  String? whoKept(String id) {
+    final who = whoOf(id);
+    return who == null ? null : keptWho(who);
+  }
+
+  /// [establishedPerson], for keeping ([keptWho]).
+  String? establishedKept(String id, {Duration age = const Duration(days: 30)}) {
+    final who = establishedPerson(id, age: age);
+    return who == null ? null : keptWho(who);
+  }
 
   /// All that is kept, as handles.json holds it: every hash as it is on the wire but a verified number's, which is
   /// kept under the phone key.
@@ -1289,13 +1325,18 @@ class Handles {
     for (final e in _lostNumbers.entries) {
       (links[e.key] ??= {})['phone'] = e.value;
     }
+    Iterable<String> kept(Iterable<String> keys) => pk == null ? keys : keys.map((k) => _seal(pk, k));
+    final watch = _phoneKeyLost ? _lostWatch ?? const {} : {for (final e in _watch.entries) e.key: kept(e.value).toList()};
+    final pending = _phoneKeyLost ? _lostPending ?? const {} : {for (final e in _pending.entries) e.key: kept(e.value).toList()};
+    _sealedOf = _sealedNext;
+    _sealedNext = {};
     return {
       if (pk != null || _phoneKeyLost) 'pk': 1,
       'secret': _secret,
       'links': links,
       'listed': _listed.toList(),
-      'watch': {for (final e in _watch.entries) e.key: e.value.toList()},
-      'pending': _pending,
+      'watch': watch,
+      'pending': pending,
       'names': _names,
       'kept': _kept,
       'curl': _curl,
@@ -1340,6 +1381,11 @@ class Handles {
     final now = _now();
     final cutoff = now.subtract(stateLife);
     _asked.removeWhere((_, a) => a.at.isBefore(cutoff));
+    // The files as they were before the phone key, past their fortnight: looked for once an hour.
+    if (dataDir != null && (_copiesLooked == null || now.difference(_copiesLooked!).abs() >= const Duration(hours: 1))) {
+      _copiesLooked = now;
+      PhoneKey.forgetOldCopies(dataDir!, now);
+    }
     _keptBy.removeWhere((_, l) => !l.any((p) => now.millisecondsSinceEpoch - p.at <= Duration.millisecondsPerDay));
     _badgeAsksFrom.removeWhere((_, l) => !l.any((t) => now.difference(t) <= const Duration(hours: 1)));
     _textedSignIn.removeWhere((t) => now.difference(t) > const Duration(days: 1));

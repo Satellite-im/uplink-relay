@@ -241,9 +241,9 @@ void main() {
     await maya(number: '+1 415 555 0100');
     var n = 0, sent = 0;
     for (var hour = 0; hour < 6; hour++) {
-      // Two identities made a moment ago, three numbers each: more than the place's hour.
-      final two = [_hexId(), _hexId()];
-      for (var i = 0; i < 2 * Handles.textsAnHour; i++) {
+      // Four identities made a moment ago, three numbers each: more than the place's hour.
+      final two = [_hexId(), _hexId(), _hexId(), _hexId()];
+      for (var i = 0; i < 4 * Handles.textsAnHour; i++) {
         final r = await say(two[i ~/ Handles.textsAnHour], {'dir': 'text', 'p': 'phone', 'handle': '+1212555${(1000 + n++)}'}, place: '203.0.113.9');
         if (r['err'] == null) sent++;
       }
@@ -424,6 +424,88 @@ void main() {
     final all = jsonDecode(f.readAsStringSync()) as Map;
     expect(all.containsKey('pk'), isFalse);
     expect((((all['links'] as Map)[m.id] as Map)['phone'] as Map)['k'], k);
+  });
+
+  test('L23 the hashes installs watch for (their contacts\' numbers), and those waiting to be told of, are kept under the key too; with the key gone they stay in the file as they are', () async {
+    final m = Who();
+    await claim(m, 'maya');
+    final k = Handles.keyOf('phone', '+14155550100');
+    // A friend with Maya's number in their contacts watches for it.
+    final friend = _hexId();
+    come(friend);
+    await say(friend, {'dir': 'watch', 'add': [k]});
+    handles.save();
+    final f = File('${dir.path}/handles.json');
+    final all = jsonDecode(f.readAsStringSync()) as Map;
+    expect((all['watch'] as Map)[friend], hasLength(1));
+    expect(f.readAsStringSync(), isNot(contains(k)));
+    // Read again and written plain (phone-key.off): the same hashes come back.
+    File('${dir.path}/phone-key.off').writeAsStringSync('');
+    Handles(dataDir: dir, texts: texts, now: () => clock).load();
+    final plain = jsonDecode(f.readAsStringSync()) as Map;
+    expect((plain['watch'] as Map)[friend], [k]);
+    // A hash waiting to be told of (another network's: a number is told to nobody), as a build before kept it.
+    final k2 = Handles.keyOf('github', 'maya');
+    plain['pending'] = {friend: [k2]};
+    f.writeAsStringSync(jsonEncode(plain));
+    // Under the key again, and the key gone: the lists are written back as the file had them.
+    File('${dir.path}/phone-key.off').deleteSync();
+    Handles(dataDir: dir, texts: texts, now: () => clock).load();
+    final kept = jsonDecode(f.readAsStringSync()) as Map;
+    expect((kept['watch'] as Map)[friend], isNot([k]));
+    expect((kept['pending'] as Map)[friend], hasLength(1));
+    expect((kept['pending'] as Map)[friend], isNot([k2]));
+    final key = File('${dir.path}/phone-key').readAsStringSync();
+    File('${dir.path}/phone-key').deleteSync();
+    PhoneKey.forgetForTest();
+    final lost = Handles(dataDir: dir, texts: texts, now: () => clock)..load();
+    final other = _hexId();
+    lost.came(other, (_) {}, key: [2, ...List.filled(32, 7)]);
+    await lost.said(other, {'dir': 'watch', 'add': ['ab' * 32]}, (_) {});
+    lost.save();
+    final after = jsonDecode(f.readAsStringSync()) as Map;
+    expect(after['watch'], kept['watch']);
+    expect(after['pending'], kept['pending']);
+    // The key put back: both read as they were.
+    File('${dir.path}/phone-key').writeAsStringSync(key);
+    File('${dir.path}/phone-key.off').writeAsStringSync('');
+    PhoneKey.forgetForTest();
+    Handles(dataDir: dir, texts: texts, now: () => clock).load();
+    final back = jsonDecode(f.readAsStringSync()) as Map;
+    expect((back['watch'] as Map)[friend], [k]);
+    expect((back['pending'] as Map)[friend], [k2]);
+  });
+
+  test('L23 whoKept: someone by their number, for what keeps it in a file: the number\'s hash under the key, the same every time and after a restart', () async {
+    final m = Who();
+    await claim(m, 'maya');
+    expect(handles.whoKept(m.id), isNull);
+    await verify(m, '+1 415 555 0100');
+    final k = Handles.keyOf('phone', '+14155550100');
+    expect(handles.whoOf(m.id), 'phone|$k');
+    final kept = handles.whoKept(m.id)!;
+    expect(kept, startsWith('phone|'));
+    expect(kept, isNot(contains(k)));
+    expect(kept, PhoneKey.of(dir)!.sealWho('phone|$k'));
+    expect(handles.whoKept(m.id), kept);
+    expect(handles.keptWho('mastodon|abc'), 'mastodon|abc');
+    handles.save();
+    final again = Handles(dataDir: dir, texts: texts, now: () => clock)..load();
+    expect(again.whoKept(m.id), kept);
+  });
+
+  test('L23 the files as they were before the key hold bare hashes: each is deleted a fortnight after it was made, as the relay starts and as it sweeps', () {
+    final old = File('${dir.path}/handles.json.before-phone-key')..writeAsStringSync('{}');
+    final other = File('${dir.path}/invites.json.before-phone-key')..writeAsStringSync('{}');
+    old.setLastModifiedSync(clock.subtract(const Duration(days: 13)));
+    other.setLastModifiedSync(clock.subtract(const Duration(days: 15)));
+    Handles(dataDir: dir, texts: texts, now: () => clock).load();
+    expect(other.existsSync(), isFalse);
+    expect(old.existsSync(), isTrue);
+    clock = clock.add(const Duration(days: 2));
+    handles.sweep();
+    expect(old.existsSync(), isFalse);
+    expect(File('${dir.path}/phone-key').existsSync() || !File('${dir.path}/handles.json').existsSync(), isTrue);
   });
 
   test('L23 invite_rewards.json keeps numbers\' hashes and the someones made of them under the same key, and reads them back', () {
