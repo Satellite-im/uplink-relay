@@ -512,6 +512,21 @@ souls and the rest have moved. Kept for good, a few hundred bytes each; nothing 
 moved keeps a tombstone in `accounts.json` (its address and the new one, the day, the move, its password's proof and
 settings, and its devices' numbers until the 24 hours are out), never its blobs.
 
+**Accounts' limits.** The accounts' sealed backups are all in memory, so there is a most to them, each a setting in the
+env file, read as the relay starts:
+
+| Setting | Default | What it limits | How far, in 300 MB of memory |
+|---|---|---|---|
+| `GHOST_ACCT_NEW_A_DAY` | 500 | Accounts made in a day (UTC) by everyone together, and their backups at 8 KB for each: 4 MB | 2,000 fills the default 16 MB in a day. It takes no memory itself |
+| `GHOST_ACCT_MOST` | 5000 | Accounts in all | 14,000, with `GHOST_ACCT_MB` at 16 |
+| `GHOST_ACCT_MB` | 16 | Megabytes of backups at which no more accounts are taken. Those here already may grow to one and a half times it, by a quarter of it a day, and save small changes up to two and a half times it | 24 |
+
+Raise them together: backups of 11 KB each come to 16 MB at about 1,450 accounts, long before 5,000. Measured with the
+accounts alone in the program: 14,000 small ones (16 MB) took 100 MB at the most, and 60 MB of backups, the most there
+can be at 24, took 130 MB. Everything else the relay holds is on top of that, so look at what it uses first
+(`systemctl show ghost-relay -p MemoryCurrent -p MemoryPeak`). When someone is turned away the log says so once a day
+for each limit, with the setting to raise; those with an account still sign in.
+
 **The hub's packets for people who are away**, and what a room keeps for whoever joins later (a space's words,
 deletions, roster and reactions), are held in memory, and a restart loses them, unless the relay's keeper sets
 `GHOST_HUB_KEEP_HELD=1` (off by default; `lib/held_store.dart`). Then they are on the machine's disk too, under

@@ -84,7 +84,7 @@ void main() {
     }
     expect(refused, noMore);
     expect(made, lessThan(40), reason: '4 MB of the largest');
-    expect(accounts.bytesKept, lessThanOrEqualTo(Accounts.newBytesADay));
+    expect(accounts.bytesKept, lessThanOrEqualTo(accounts.newBytesADay));
     accounts.save();
     accounts = open();
     expect(await put(_Who(), 120000), noMore, reason: 'a restart gives no more');
@@ -104,7 +104,7 @@ void main() {
   test('full for new ones: nobody new, and those here grow on', () async {
     final mine = _Who();
     expect(await put(mine, 2000), isNull);
-    fill(Accounts.maxBytesForNew, 100000);
+    fill(accounts.maxBytesForNew, 100000);
     expect(await put(_Who(), 2000), noMore);
     expect(await put(mine, 60000), isNull);
   });
@@ -113,8 +113,8 @@ void main() {
     final small = _Who(), large = _Who();
     expect(await put(small, 1200), isNull);
     expect(await put(large, 100000), isNull);
-    fill(Accounts.maxBytes, 100000);
-    expect(accounts.bytesKept, greaterThan(Accounts.maxBytes));
+    fill(accounts.maxBytes, 100000);
+    expect(accounts.bytesKept, greaterThan(accounts.maxBytes));
     expect(await put(small, 4000), isNull);
     expect(await put(small, 6000), noRoom);
     expect(await put(large, 100400), isNull);
@@ -128,9 +128,21 @@ void main() {
   test('past all of it: what takes no more room is still saved', () async {
     final mine = _Who();
     expect(await put(mine, 2000), isNull);
-    fill(Accounts.maxBytesAtAll, 100000);
+    fill(accounts.maxBytesAtAll, 100000);
     expect(await put(mine, 2100), noRoom);
     expect(await put(mine, 2000), isNull);
+  });
+
+  test('the limits are settings; one that is no number over 0 is the default', () async {
+    final as = Accounts(dataDir: dir, newADay: 2, most: 3, megabytes: 24);
+    expect((as.newADay, as.most, as.maxBytesForNew, as.maxBytes, as.maxBytesAtAll), (2, 3, 24 << 20, 36 << 20, 60 << 20));
+    final wrong = Accounts(dataDir: dir, newADay: 0, most: -1, megabytes: null);
+    expect((wrong.newADay, wrong.most, wrong.megabytes), (500, 5000, 16));
+    expect((wrong.newBytesADay, wrong.growthADay), (4000 << 10, 4 << 20));
+    accounts = Accounts(dataDir: dir, handles: Handles()..load(), now: () => clock, newADay: 2, most: 3)..load();
+    expect([await put(_Who(), 1000), await put(_Who(), 1000), await put(_Who(), 1000)], [null, null, noMore]);
+    clock = clock.add(const Duration(days: 1));
+    expect([await put(_Who(), 1000), await put(_Who(), 1000)], [null, noMore], reason: 'three in all');
   });
 
   test('a file written and read in pieces is the same file', () async {

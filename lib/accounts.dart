@@ -42,9 +42,15 @@ import 'sha256.dart';
 /// An app from before this (0.9.4 and earlier) never says any `acct-` message, and nothing it does say is answered
 /// differently: the hub sends these here and everything else where it went before.
 class Accounts {
-  Accounts({this.dataDir, this.handles, this.moves, DateTime Function()? now, this.verbose = false, this.approval = false, Random? random})
+  Accounts({this.dataDir, this.handles, this.moves, DateTime Function()? now, this.verbose = false, this.approval = false, int? newADay, int? most, int? megabytes, Random? random})
       : _now = now ?? DateTime.now,
+        newADay = _over0(newADay, newAccountsADay),
+        most = _over0(most, maxAccounts),
+        megabytes = _over0(megabytes, defaultMegabytes),
         _random = random ?? Random.secure();
+
+  /// A limit as set, or [otherwise] where it isn't a number over 0: a slip in the env file never shuts everyone out.
+  static int _over0(int? set, int otherwise) => set != null && set > 0 ? set : otherwise;
 
   /// Whether a sign-in by password with no texted code waits for a device already signed in to approve it
   /// (GHOST_ACCT_APPROVAL=1). Off, everything is answered as it was before approvals.
@@ -178,9 +184,14 @@ class Accounts {
   /// of made-up ones leaves it alone, how much those already here may grow (the relay's second audit, 2026-12-12: one
   /// address is a place of its own through each relay, so a share for each place alone held nobody). On 2026-12-12 the
   /// main relay kept 160 accounts in 1.8 MB, and the most made in a day were 51.
+  ///
+  /// [newADay] is a setting (GHOST_ACCT_NEW_A_DAY), and the bytes those made in a day may be go with it, [eachNew] for
+  /// each; how much those here may grow goes with [megabytes].
+  final int newADay;
   static const newAccountsADay = 500;
-  static const newBytesADay = 4 << 20;
-  static const growthADay = 4 << 20;
+  static const eachNew = 8 << 10;
+  int get newBytesADay => max(newADay * eachNew, 2 * maxBlob);
+  int get growthADay => maxBytesForNew ~/ 4;
 
   /// `acct-hello` from one place in an hour (L21: it was not counted at all, and says whether an address has an
   /// account). A device asks once as it starts.
@@ -207,9 +218,14 @@ class Accounts {
   /// already here. They can always sign in, and save what takes no more room; and, up to [maxBytesAtAll], past every
   /// other limit, a backup that is small whole ([alwaysKept]) or has grown by a little today ([alwaysGrows]): the same
   /// things sealed again are seldom the same length.
-  static const maxBytes = 24 << 20;
-  static const maxBytesForNew = 16 << 20;
-  static const maxBytesAtAll = 40 << 20;
+  ///
+  /// [megabytes] (GHOST_ACCT_MB) is where new accounts stop, and the rest goes with it; [most] (GHOST_ACCT_MOST) is how
+  /// many there may be. How far each can go is in README.md, "Accounts' limits".
+  final int megabytes, most;
+  static const defaultMegabytes = 16;
+  int get maxBytesForNew => megabytes << 20;
+  int get maxBytes => maxBytesForNew * 3 ~/ 2;
+  int get maxBytesAtAll => maxBytesForNew * 5 ~/ 2;
   static const alwaysKept = 4 << 10;
   static const alwaysGrows = 1 << 10;
 
@@ -330,9 +346,15 @@ class Accounts {
   /// Whether everyone together has room for an account more, of [size].
   bool _roomForNew(int size, DateTime now) {
     _newDay(now);
-    final ok = _accounts.length < maxAccounts && _bytes + size <= maxBytesForNew && _madeToday < newAccountsADay && _madeBytesToday + size <= newBytesADay;
-    if (!ok) _full('no more accounts are taken');
-    return ok;
+    final full = _accounts.length >= most
+        ? 'GHOST_ACCT_MOST ($most)'
+        : _bytes + size > maxBytesForNew
+            ? 'GHOST_ACCT_MB ($megabytes)'
+            : _madeToday >= newADay || _madeBytesToday + size > newBytesADay
+                ? 'GHOST_ACCT_NEW_A_DAY ($newADay)'
+                : null;
+    if (full != null) _full('no more accounts are taken', full);
+    return full == null;
   }
 
   /// Whether the account at [address] may grow by [bytes], to [size].
@@ -341,7 +363,7 @@ class Accounts {
     if (bytes <= 0) return true;
     if (_bytes + bytes <= maxBytes && _grownToday + bytes <= growthADay) return true;
     if (_bytes + bytes <= maxBytesAtAll && (size <= alwaysKept || (_grewToday[address] ?? 0) + bytes <= alwaysGrows)) return true;
-    _full('accounts may only grow a little');
+    _full('accounts may only grow a little', 'GHOST_ACCT_MB ($megabytes)');
     return false;
   }
 
@@ -356,13 +378,13 @@ class Accounts {
     _grewToday[address] = (_grewToday[address] ?? 0) + bytes;
   }
 
-  bool _saidFull = false;
+  final Set<String> _saidFull = {};
 
-  /// Said once a day, for whoever keeps the relay: a person was turned away.
-  void _full(String what) {
-    if (_saidFull) return;
-    _saidFull = true;
-    stderr.writeln('accounts: WARNING: $what today: ${_accounts.length} kept in ${_bytes >> 10} KB, $_madeToday made today in ${_madeBytesToday >> 10} KB, grown by ${_grownToday >> 10} KB (limits: accounts.dart, maxBytes and newAccountsADay).');
+  /// Said once a day for each limit, for whoever keeps the relay: a person was turned away, and the [setting] that
+  /// raises it.
+  void _full(String what, String setting) {
+    if (!_saidFull.add(setting)) return;
+    stderr.writeln('accounts: WARNING: $what today: the limit is $setting in the env file (README.md, "Accounts\' limits"). ${_accounts.length} kept in ${_bytes >> 10} KB; today $_madeToday made in ${_madeBytesToday >> 10} KB, and those here grew by ${_grownToday >> 10} KB.');
   }
 
   void _newDay(DateTime now) {
@@ -371,7 +393,7 @@ class Accounts {
     _today = day;
     _madeToday = _madeBytesToday = _grownToday = 0;
     _grewToday.clear();
-    _saidFull = false;
+    _saidFull.clear();
   }
 
   /// Whether [place] may add [bytes] to the accounts today, an account made with them where [made]; counted where so.
