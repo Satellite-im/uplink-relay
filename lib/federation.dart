@@ -1126,7 +1126,26 @@ class Federation {
     final relay = said['relay'];
     void no(String why) => tell({'dir': 'relay-manage', 'relay': ?(relay is String ? relay : null), 'ok': false, 'err': why});
     if (relay is! String || said['m'] is! Map) return no('bad');
-    if (_managing.length >= manageMost) return no('busy');
+    // Each connection may have [manageEach] waiting, and each relay asked [manageEachRelay]: before, one app asking a
+    // relay that never answers held every place, and everyone else was told `busy` (audit of 2026-12-11, L6). A
+    // connection is known by what it is answered through ([tell], the hub's own for it).
+    var mine = 0, theirs = 0;
+    final each = <void Function(Map<String, Object?>), int>{};
+    for (final w in _managing.values) {
+      if (identical(w.tell, tell)) mine++;
+      if (w.link.id == relay) theirs++;
+      each[w.tell] = (each[w.tell] ?? 0) + 1;
+    }
+    if (mine >= manageEach || theirs >= manageEachRelay) return no('busy');
+    if (_managing.length >= manageMost) {
+      // Full all the same (many connections, many relays that don't answer): the connection with the most waiting
+      // gives up its oldest to one with fewer.
+      final most = each.entries.reduce((a, b) => b.value > a.value ? b : a);
+      if (most.value <= mine + 1) return no('busy');
+      final q = _managing.entries.firstWhere((e) => identical(e.value.tell, most.key));
+      _managing.remove(q.key);
+      q.value.tell({'dir': 'relay-manage', 'relay': q.value.link.id, 'ok': false, 'err': 'busy'});
+    }
     _Link? link;
     for (final l in _links.reversed) {
       if (l.id == relay && !l.outbound && l.wantsStay && l.socket.isOpen) {
@@ -1668,23 +1687,108 @@ class Federation {
     while (_checks.length > 50000) {
       _checks.remove(_checks.keys.first);
     }
+    // Someone else's record, new to this relay, takes a place among the others' ([HomeBook.maxOthers], the least lately
+    // used let go): each giver has a share of those places in [othersEvery], so no one giver's records can push out
+    // what the rest gave and is still in use (audit of 2026-12-11, L5). Not a relay this one keeps linked or stays
+    // with: Uplink's own give everyone's.
+    final share = held == null && !(byOwner && shape.rec!.a == from) ? _othersShare(from) : null;
+    if (share != null && !own.others.take(now, othersEvery, share)) return 'busy';
     final hourly = perHour ?? checksAnHour;
-    if (!own.hour.take(now, const Duration(hours: 1), hourly)) return 'busy';
+    if (!own.hour.take(now, const Duration(hours: 1), hourly)) {
+      if (share != null) own.others.back();
+      return 'busy';
+    }
     if (!own.second.take(now, const Duration(seconds: 1), max(1, hourly > checksAnHour ? checksASecond ~/ 2 : checksASecond ~/ 4))) {
       own.hour.back();
+      if (share != null) own.others.back();
       return 'busy';
     }
     if (!_checksNow.take(now, const Duration(seconds: 1), checksASecond)) {
       own.hour.back();
       own.second.back();
+      if (share != null) own.others.back();
       return 'busy';
     }
     final read = HomeRecord.read(json, now: now);
     final rec = read.rec;
-    if (rec == null) return read.err!;
+    if (rec == null) {
+      if (share != null) own.others.back();
+      return read.err!;
+    }
     final kept = homes.keep(rec, byOwner: byOwner && rec.a == from);
     _changed();
     return kept ? 'kept' : 'held';
+  }
+
+  /// Moves from relays this one doesn't keep linked (audit of 2026-12-11, M5). Whether one is being taken now, so the
+  /// hub's telling of it is not said on ([tellMove]); the old ids of those this relay has from such relays alone, the
+  /// newest [strangerMovesMost] (as many as moves.dart keeps of them), never said on; and how many new ones each such
+  /// relay ([_whoOf]: every relay with no address shares one count) and all of them together have given today.
+  bool _movesQuiet = false;
+  final LinkedHashSet<String> _strangerMoves = LinkedHashSet();
+  final Map<String, _Count> _movesBy = {};
+  final _Count _movesByAll = _Count();
+  static const strangerMovesMost = 5000;
+  static const movesALinkADay = 50;
+  static const movesStrangersADay = 500;
+
+  /// Whether [entry], a move said by [link] (a relay this one doesn't keep), is taken: only one with a statement not
+  /// known here already, under that relay's count of records, its share of new moves today and everyone's, and, as a
+  /// move in a home record is ([_takeMove]), its count of checks and everyone's this second. Before, such a move
+  /// skipped the checks every other signature waits its turn under.
+  bool _mayTakeMove(_Link link, String who, Object? entry) {
+    final moves = _moves;
+    if (moves == null || entry is! Map) return false;
+    final now = _now();
+    if (!_meter(who).records.take(now, const Duration(minutes: 1), recordsAMinute)) return false;
+    var fresh = 0;
+    for (final s in [entry['move'], entry['contest']]) {
+      if (s == null) continue;
+      if (s is! Map || s['o'] is! String) return false;
+      final had = moves.of(s['o'] as String);
+      if (had != null && (had.move.sameAs(s) || (had.contest?.sameAs(s) ?? false))) continue;
+      fresh++;
+    }
+    if (fresh == 0) return false;
+    const day = Duration(days: 1);
+    final mine = _movesBy[who] ??= _Count();
+    if (_movesBy.length > 2048) _movesBy.removeWhere((_, c) => c.over(now, day));
+    if (!mine.take(now, day, movesALinkADay, by: fresh)) return false;
+    if (!_movesByAll.take(now, day, movesStrangersADay, by: fresh)) {
+      mine.back(fresh);
+      return false;
+    }
+    final own = _checks.remove('relay:$who') ?? _Checks();
+    _checks['relay:$who'] = own;
+    if (!own.hour.take(now, const Duration(hours: 1), link.url != null ? checksAnHour * 10 : checksAnHour, by: fresh)) {
+      mine.back(fresh);
+      _movesByAll.back(fresh);
+      return false;
+    }
+    if (!_checksNow.take(now, const Duration(seconds: 1), checksASecond, by: fresh)) {
+      mine.back(fresh);
+      _movesByAll.back(fresh);
+      own.hour.back(fresh);
+      return false;
+    }
+    return true;
+  }
+
+  /// How many records of other relays' people, new to this relay, the giver [from] may add in [othersEvery]: an eighth
+  /// of the places there are for a relay at an address this relay has checked, a sixteenth for anyone else (an install;
+  /// a relay with no address that stays; all the relays with no address and no standing together). Null for a relay
+  /// this one keeps linked or stays linked to, which has no share to keep to. One giver alone can then let go only what
+  /// nobody has used for two days (four, for those with the smaller share).
+  /// Never fewer than [othersLeast], however few places a relay is given.
+  static const othersEvery = Duration(hours: 6);
+  static const othersLeast = 8;
+  int? _othersShare(String from) {
+    if (from.startsWith('relay:u:')) {
+      final url = from.substring(8);
+      if (url == config.via || config.keep.contains(url)) return null;
+      return max(othersLeast, homes.maxOthers ~/ 8);
+    }
+    return max(othersLeast, homes.maxOthers ~/ 16);
   }
 
   /// A move that came in a home record ([_takeRecord]): one known already costs nothing; any other is checked (two
@@ -2181,7 +2285,14 @@ class Federation {
 
   /// Says [e] to every relay linked now: `{"fed": "move", "entry": <MoveEntry.toJson>}`. A relay this one keeps linked
   /// takes all of it; any other only its statements, which check themselves.
+  ///
+  /// A move this relay has only from a relay it doesn't keep is said to nobody (audit of 2026-12-11, M5): any linked
+  /// relay could make up identities that never were and "move" them, and each one was said on to every relay, which
+  /// kept it for good. A real person's move still reaches the others: their own app says it to the relay their account
+  /// is on (`{"dir": "move"}`, hub.dart), which says it on as before; it goes with their home record wherever that is
+  /// given ([_takeRecord]); and a relay of theirs says it to each relay as it links with it.
   void tellMove(MoveEntry e) {
+    if (_movesQuiet || _strangerMoves.contains(e.o)) return;
     final said = {'fed': 'move', 'entry': e.toJson()..remove('holder')};
     for (final l in _links) {
       _tell(l, said);
@@ -2579,6 +2690,7 @@ class Federation {
   void _linked(_Link link) {
     // The moves of the last month, so a relay that was down meanwhile retires those ids too.
     for (final e in _moves?.since(movesSaidBack) ?? const <MoveEntry>[]) {
+      if (_strangerMoves.contains(e.o)) continue;
       _tell(link, {'fed': 'move', 'entry': e.toJson()..remove('holder')});
     }
     if (config.roomHome.isNotEmpty && link.url == config.roomHome) onRoomHome();
@@ -2972,9 +3084,28 @@ class Federation {
         // A move another relay took. From one this relay keeps linked (Uplink's own), all of it as it says; from any
         // other, its statements alone, under that relay's count of records (each costs two signatures checked).
         final trusted = _kept(link);
-        if (!trusted && !_meter(who).records.take(_now(), const Duration(minutes: 1), recordsAMinute)) return;
+        final entry = m['entry'];
+        if (!trusted && !_mayTakeMove(link, who, entry)) return;
         link.used = _now();
-        _moves?.merge(m['entry'], trusted: trusted, authority: trusted && config.roomHome.isNotEmpty && link.url == config.roomHome);
+        final old = entry is Map && entry['move'] is Map ? (entry['move'] as Map)['o'] : null;
+        final known = old is String && _moves?.of(old) != null;
+        // What a relay that isn't kept says is never said on ([tellMove]): not now, as the hub hears of it, nor later.
+        _movesQuiet = !trusted;
+        try {
+          _moves?.merge(entry, trusted: trusted, authority: trusted && config.roomHome.isNotEmpty && link.url == config.roomHome);
+        } finally {
+          _movesQuiet = false;
+        }
+        if (old is String) {
+          if (trusted) {
+            _strangerMoves.remove(old);
+          } else if (!known && _moves?.of(old) != null) {
+            _strangerMoves.add(old);
+            while (_strangerMoves.length > strangerMovesMost) {
+              _strangerMoves.remove(_strangerMoves.first);
+            }
+          }
+        }
       case 'home':
         // A record it gives: to show whom it speaks for, or where someone lives. Checked like any other, under that
         // relay's own counts; one too many to check just now is remembered, so a packet from them is answered busy.
@@ -3344,6 +3475,9 @@ class _Count {
 class _Checks {
   final hour = _Count();
   final second = _Count();
+
+  /// The records of other relays' people, new to this relay, it has given lately ([Federation._othersShare]).
+  final others = _Count();
 }
 
 /// What one linked relay (by [Federation._whoOf]) has sent lately.
