@@ -157,6 +157,7 @@ void main() {
     final c = TestRelay(net, 'c.test', seed: 7, public: false, via: o.url, grantsFile: '${dir.path}/grants.json');
     final owner = Key();
     final circleRoom = roomHashOf(room);
+    net.roomOwners[circleRoom] = owner.id;
     File('${dir.path}/grants.json').writeAsStringSync(jsonEncode({
       'grants': [owner.sign(grantBody(c.id, circleRoom, owner.id, net.clock))],
     }));
