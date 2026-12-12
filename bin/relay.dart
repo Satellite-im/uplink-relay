@@ -144,7 +144,7 @@ Future<void> _main(List<String> args) async {
   // plugins to our plugin marketplace and I'd like to be able to verify them for the store through a review process"):
   // what it keeps under the data folder, its limits from the environment (GHOST_MARKET_*), and who is who from the
   // handles: a username's owner and when it was claimed, the number or account behind a key, and the admin's sign-in.
-  final market = Market(dir: Directory('${data.path}/market'), config: MarketConfig.fromEnvironment(env), ownsName: handles.ownsName, whoOf: handles.whoOf, adminSignedIn: handles.adminSignedIn, claimedOn: handles.claimedOn, usernameOf: handles.usernameOf, verbose: verbose);
+  final market = Market(dir: Directory('${data.path}/market'), config: MarketConfig.fromEnvironment(env), ownsName: handles.ownsName, whoOf: handles.whoKept, adminSignedIn: handles.adminSignedIn, claimedOn: handles.claimedOn, usernameOf: handles.usernameOf, verbose: verbose);
   // The media relay calls fall back on where two devices can't reach each other (turn.dart): coturn's shared secret
   // and where it is (GHOST_TURN_SECRET, GHOST_TURN_URLS); without them calls are direct only.
   final turn = TurnConfig.fromEnvironment(env);
@@ -230,7 +230,7 @@ Future<void> _main(List<String> args) async {
           pool: buckets == null ? poolSaid : (poolSaid != null && poolSaid > 0 ? poolSaid : 5000),
           signedOnly: buckets != null || env['GHOST_REWARDS_SIGNED'] == '1',
           unpaid: {for (final n in (env['GHOST_REWARDS_UNPAID'] ?? '').split(',')) if (n.trim().isNotEmpty) n.trim()},
-          personOf: handles.establishedPerson,
+          personOf: handles.establishedKept,
         )
       : null;
   if (rewards != null) federation?.onCarried = rewards.carried;
@@ -312,7 +312,7 @@ Future<void> _main(List<String> args) async {
           takeFree: handles.takeFree,
           creditFree: handles.creditFree,
           phoneKeyOf: handles.phoneKeyOf,
-          whoOf: handles.whoOf,
+          whoOf: handles.whoKept,
           sinceOf: handles.sinceOf,
           phoneSinceOf: handles.phoneSinceOf,
           alarm: (words) => stderr.writeln('STARDUST ALARM: $words'),
