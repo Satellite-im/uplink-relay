@@ -314,6 +314,41 @@ void main() {
     expect(await ask(maya.id, answer(maya, guess['req'] as String, guesser.id, true, at: clock)), containsPair('err', 'That sign-in is no longer waiting.'));
   });
 
+  // Found when the relay audit's counting of guesses met this (2026-12-12): a right one taken back off the count, a
+  // request's name kept for a right one and new for each wrong one, and the one too many waiting, each told them apart.
+  test('a verified number, waiting for a device: whatever one asker or several try, and however often, right passwords are answered as wrong ones', () async {
+    await account('maya', number: '+1 415 555 0100');
+    // Every answer to a run of tries, each under the asker named, all from one place; names of requests by their order.
+    Future<List<Object?>> run(String auth, List<(int, Duration)> tries, {required String place}) async {
+      final askers = <int, Who>{};
+      final names = <Object?>[];
+      final said = <Object?>[];
+      for (final (who, later) in tries) {
+        clock = clock.add(later);
+        final m = <String, Object?>{};
+        await accounts.said(askers.putIfAbsent(who, Who.new).id, {'dir': 'acct-get', 'name': 'maya', 'auth': auth, 'wait': true}, m.addAll, place: place);
+        if (m['req'] != null && !names.contains(m['req'])) names.add(m['req']);
+        said.add([m['err'], m['wait'], if (m['req'] != null) names.indexOf(m['req']), m.keys.toList()]);
+      }
+      return said;
+    }
+
+    const soon = Duration(seconds: 1), next = Duration(minutes: 3);
+    final runs = {
+      'one asker, at once': [for (var i = 0; i < 6; i++) (0, soon)],
+      'one asker, past the ten minutes': [for (var i = 0; i < 6; i++) (0, next)],
+      'more askers than may wait at once': [for (var i = 0; i < 5; i++) (i, next)],
+    };
+    for (final MapEntry(key: what, value: tries) in runs.entries) {
+      final guessed = await run(wrong, tries, place: '$what, wrong');
+      clock = clock.add(const Duration(hours: 2));
+      accounts.sweep();
+      expect(await run(right, tries, place: '$what, right'), guessed, reason: what);
+      clock = clock.add(const Duration(hours: 2));
+      accounts.sweep();
+    }
+  });
+
   test('a device that connects while a sign-in waits is told of it; after ten minutes it is gone and the devices hear so', () async {
     final maya = await account('maya');
     final fresh = Who();

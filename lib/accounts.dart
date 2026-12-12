@@ -457,10 +457,15 @@ class Accounts {
     _asks.removeWhere((_, x) => now.difference(x.at) > askFor);
     var ask = _asks.values.where((x) => x.a == address && x.by == id).firstOrNull;
     if (ask == null) {
-      if (_asks.values.where((x) => x.a == address).length >= asksAtOnce) return no('Too many sign-ins are waiting on this account. Try again in a few minutes.');
+      final (req: req, at: at) = quiet ? _quietReq(key, now) : (req: _newReq(), at: now);
+      if (_asks.values.where((x) => x.a == address).length >= asksAtOnce) {
+        if (!quiet) return no('Too many sign-ins are waiting on this account. Try again in a few minutes.');
+        // Only a right password could be one too many: answered as a wrong one is.
+        tell({'dir': 'acct-get', 'name': said['name'], 'wait': true, 'req': req});
+        return false;
+      }
       final about = said['ask'];
-      final req = _newReq();
-      ask = _asks[req] = _Ask(req, address, id, about is Map ? _short(about['n'], 60) : '', about is Map ? _short(about['p'], 20) : '', now, tell);
+      ask = _asks[req] = _Ask(req, address, id, about is Map ? _short(about['n'], 60) : '', about is Map ? _short(about['p'], 20) : '', at, tell);
       _say('${address.substring(0, 8)} a sign-in waits for a device');
       _tellAll(owner, ask.said);
     } else {
@@ -470,6 +475,17 @@ class Accounts {
     tell({'dir': 'acct-get', 'name': said['name'], 'wait': true, 'req': ask.req, if (!quiet) 'online': _tells[owner]?.length ?? 0});
     return false;
   }
+
+  /// The request's name an asker at an account with a number is given ([_wait]'s `quiet`), and since when: one for
+  /// each asker and account for [askFor] from its first try, whatever password it tries, so asking again tells a right
+  /// one from a wrong one by neither the name nor when it changes.
+  ({String req, DateTime at}) _quietReq(String key, DateTime now) {
+    final had = _quiet[key];
+    if (had != null && now.difference(had.at) <= askFor) return had;
+    return _quiet[key] = (req: _newReq(), at: now);
+  }
+
+  final Map<String, ({String req, DateTime at})> _quiet = {};
 
   /// The sign-ins waiting out [laterFor] on [account], put in place of what it kept.
   void _setLate(Map<String, Object?> account, List<Map<String, Object?>> late) {
@@ -659,6 +675,7 @@ class Accounts {
     _passed.removeWhere((_, t) => now.difference(t) > passedFor);
     _approved.removeWhere((_, t) => now.difference(t) > passedFor);
     _refused.removeWhere((_, t) => now.difference(t) > refusedFor);
+    _quiet.removeWhere((_, q) => now.difference(q.at) > askFor);
     // A sign-in nobody answered: gone, and the account's devices told so (they take the prompt down).
     for (final req in [for (final e in _asks.entries) if (now.difference(e.value.at) > askFor) e.key]) {
       final ask = _asks.remove(req)!;
@@ -881,7 +898,7 @@ class Accounts {
           if (pwv == null) return err('Sign in to this account with its recovery words.');
           if (auth == null || auth.length != 32 || !_same(sha256(auth), pwv)) {
             // Answered as a right one is: a request's name that names nothing, and no device told.
-            if (quiet) return tell({'dir': 'acct-get', 'name': name, 'wait': true, 'req': _newReq()});
+            if (quiet) return tell({'dir': 'acct-get', 'name': name, 'wait': true, 'req': _quietReq(passedKey, now).req});
             // The password of the account this one moved from (made with its settings, `was` in acct-find): said so.
             final from = _tombTo[account.$1];
             final oldPwv = from == null ? null : _unhex(_tombs[from]!['pwv']);
@@ -895,6 +912,7 @@ class Accounts {
           if (waits && !_wait(id, account.$1, account.$2, said, tell, err, now, quiet: quiet)) return;
           _passed.remove(passedKey);
           _approved.remove(passedKey);
+          _quiet.remove(passedKey);
           _say('${account.$1.substring(0, 8)} handed out by username');
           tell({'dir': 'acct-get', 'name': name, 'a': account.$1, 'blob': account.$2['pw']});
         case 'acct-answer':
