@@ -143,7 +143,7 @@ class Accounts {
 
   /// [maxAccounts]: the most accounts kept. [maxDevices]: the most devices signed in to one account. [skew]: how far
   /// from this server's clock the time in a signed body may be.
-  static const maxAccounts = 5000;
+  static const maxAccounts = 2000;
   static const maxDevices = 20;
 
   /// The most an `acct-devices` body may be: the app's are a couple of hundred bytes (a device's number, a name of 60
@@ -229,7 +229,8 @@ class Accounts {
   static const alwaysKept = 4 << 10;
   static const alwaysGrows = 1 << 10;
 
-  /// address (lower case) -> {id, key, bind, pw, pwv, seed, at, devices: [{d, n, p, at, seen}]}
+  /// address (lower case) -> {id, key, bind, pw, pwv, seed, at, devices: [{d, n, p, at, seen}]}; `over` on one waiting
+  /// for the account at that address to move to it ([_mayStartOver]).
   final Map<String, Map<String, Object?>> _accounts = {};
   // The hub's name for an identity -> its account's address.
   final Map<String, String> _byId = {};
@@ -343,24 +344,38 @@ class Accounts {
   /// How much each account here has grown today, by address.
   final Map<String, int> _grewToday = {};
 
-  /// Whether everyone together has room for an account more, of [size].
-  bool _roomForNew(int size, DateTime now) {
+  /// The setting that keeps an account more, of [size], from being taken; null where there is room.
+  String? _fullForNew(int size, DateTime now) {
     _newDay(now);
-    final full = _accounts.length >= most
+    return _accounts.length >= most
         ? 'GHOST_ACCT_MOST ($most)'
         : _bytes + size > maxBytesForNew
             ? 'GHOST_ACCT_MB ($megabytes)'
             : _madeToday >= newADay || _madeBytesToday + size > newBytesADay
                 ? 'GHOST_ACCT_NEW_A_DAY ($newADay)'
                 : null;
-    if (full != null) _full('no more accounts are taken', full);
-    return full == null;
   }
+
+  /// Whether the install [id], whose account is here, may make the account it is about to move to ([size]) when no more
+  /// are taken: someone starting over with new keys puts the new account first, over the old identity's connection, and
+  /// says the move after (the app's lib/account/recovery.dart), and whoever has the old keys must not be able to keep
+  /// them there by using up the day's accounts. One at a time, no bigger than the old one but for a little, and held
+  /// with it (`over`: the old one's address) until its `acct-move` ends the old one; one made so makes none itself
+  /// until then.
+  bool _mayStartOver(String id, int size) {
+    final old = _byId[id], a = _accounts[old];
+    if (old == null || a == null || a['over'] != null || size > _sizeOf(a) + alwaysGrows || _bytes + size > maxBytesAtAll) return false;
+    return !_accounts.values.any((x) => x['over'] == old);
+  }
+
+  static bool _sameKilobyte(int was, int size) => (was + 1023) >> 10 == (size + 1023) >> 10;
 
   /// Whether the account at [address] may grow by [bytes], to [size].
   bool _roomToGrow(String address, int bytes, int size, DateTime now) {
     _newDay(now);
     if (bytes <= 0) return true;
+    // The same kilobyte, rounded up: always, however full. It can add up to no more than that one kilobyte for good.
+    if (_sameKilobyte(size - bytes, size)) return true;
     if (_bytes + bytes <= maxBytes && _grownToday + bytes <= growthADay) return true;
     if (_bytes + bytes <= maxBytesAtAll && (size <= alwaysKept || (_grewToday[address] ?? 0) + bytes <= alwaysGrows)) return true;
     _full('accounts may only grow a little', 'GHOST_ACCT_MB ($megabytes)');
@@ -686,7 +701,7 @@ class Accounts {
       }
       _newDay(_now());
       for (final a in _accounts.values) {
-        if (a['at'] == _today) _made(_sizeOf(a));
+        if (a['at'] == _today && a['over'] == null) _made(_sizeOf(a));
       }
       final tombs = whole['tombs'];
       if (tombs is Map) {
@@ -904,13 +919,24 @@ class Accounts {
             if (had?['gone'] != null) 'gone': had!['gone'],
             // And the sign-ins waiting out their days ([laterFor]): a backup brought up to date ends none of them.
             if (had?['late'] != null) 'late': had!['late'],
+            if (had?['over'] != null) 'over': had!['over'],
           };
           final grows = _sizeOf(record) - (had == null ? 0 : _sizeOf(had));
-          if (had == null && !_roomForNew(grows, now)) return err('No more accounts can be made on this server just now.');
           if (had != null && !_roomToGrow(address, grows, _sizeOf(record), now)) return err('This server has no room for a bigger backup just now. Try again tomorrow.');
-          // One place's share of what all the accounts may be, a day (M19).
-          if (!_mayPut(place, grows, had == null, now)) return err('Too many accounts were made or grown from where you are today. Try again tomorrow.');
-          had == null ? _made(grows) : _grew(address, grows);
+          // Room for one more, and (M19) within its place's share of what all the accounts may be, a day; else only for
+          // someone here already who is starting over.
+          final full = had == null ? _fullForNew(grows, now) : null;
+          final share = full == null && (_mayPut(place, grows, had == null, now) || (had != null && _sameKilobyte(_sizeOf(had), _sizeOf(record))));
+          final over = had == null && !share && _mayStartOver(id, grows);
+          if (over) {
+            record['over'] = _byId[id];
+          } else if (full != null) {
+            _full('no more accounts are taken', full);
+            return err('No more accounts can be made on this server just now.');
+          } else if (!share) {
+            return err('Too many accounts were made or grown from where you are today. Try again tomorrow.');
+          }
+          if (!over) had == null ? _made(grows) : _grew(address, grows);
           _bytes += grows;
           _accounts[address] = record;
           _byId[identity] = address;
@@ -1116,9 +1142,17 @@ class Accounts {
             final proof = {'body': said['body'], 'sig': said['sig']};
             // Counted in [maxBytes] with the account's blobs. Where the server is full the device is still taken off the
             // list, and its removal not kept: it then does what a removed device did before removals were kept.
-            if (_bytes + _goneSize({remove: proof}) <= maxBytes) gone[remove] = proof;
-            while (gone.length > maxDevices) {
-              gone.remove(gone.keys.first);
+            // And in the day's growth, the place's too, as a bigger backup is: twenty of them are forty kilobytes.
+            final kept = {...gone, remove: proof};
+            while (kept.length > maxDevices) {
+              kept.remove(kept.keys.first);
+            }
+            final grows = _goneSize(kept) - _goneSize(a['gone']);
+            if (_bytes + grows <= maxBytes && _roomToGrow(address, grows, _sizeOf(a) + grows, now) && _mayPut(place, grows, false, now)) {
+              gone
+                ..clear()
+                ..addAll(kept);
+              _grew(address, grows);
             }
           }
           if (remove is String) list.removeWhere((x) => x['d'] == remove);
@@ -1223,6 +1257,7 @@ class Accounts {
           _bytes -= _sizeOf(a);
           _accounts.remove(address);
           _byId.remove(a['id']);
+          if (next?['over'] == address) next!.remove('over');
           _tombs[address] = tomb;
           _tombById[a['id'] as String] = address;
           _tombTo[to] = address;

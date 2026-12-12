@@ -230,8 +230,9 @@ class Moves {
     final had = old is String ? _by[old] : null;
     // A repeat is known without a signature checked.
     if (had != null && (had.move.sameAs(json) || (had.contest?.sameAs(json) ?? false))) {
-      // Said here by its own install: no longer one heard only from afar.
-      if (!far && had.far) _near(had);
+      // Said here by its own install: no longer one heard only from afar, and told as one taken now is (the others
+      // were never told of it: [near]).
+      if (!far && had.far && _mayComeNear(place, now) && _near(had)) _tell(had, MoveChange.changed);
       if (listed && had.move.sameAs(json) && !had.listed && now.millisecondsSinceEpoch - had.at < window.inMilliseconds && had.contest == null) {
         had.listed = true;
         _changed(had);
@@ -248,24 +249,37 @@ class Moves {
     final m = MoveStatement.check(json, now: now);
     if (m == null) return (take: MoveTake.bad, entry: had);
     if (had == null && !far && !_makeRoom(stranger: _isStranger(m.o), at: ms)) return (take: MoveTake.busy, entry: null);
-    if (had != null && !far && had.far) _near(had);
-    return _takeChecked(m, listed: listed, at: ms, far: far);
+    final came = had != null && !far && had.far && _mayComeNear(place, now) && _near(had);
+    final took = _takeChecked(m, listed: listed, at: ms, far: far);
+    if (came && took.take != MoveTake.contested) _tell(had, MoveChange.changed);
+    return took;
   }
 
   bool _isStranger(String old) => !(knows?.call(old) ?? false);
 
   /// [e] was heard here, or from a relay this one keeps ([known]: which says the old id is a person's): one of this
   /// relay's own from now, where there is room for it among them.
-  void _near(MoveEntry e, {bool known = false}) {
-    if (!e.far) return;
+  /// Whether it is.
+  bool _near(MoveEntry e, {bool known = false}) {
+    if (!e.far) return true;
     final stranger = !known && _isStranger(e.o);
-    if (!_makeRoom(stranger: stranger, at: e.at)) return;
+    if (!_makeRoom(stranger: stranger, at: e.at)) return false;
     e.far = false;
     e.stranger = stranger;
     _far--;
     _changed(e);
     _farChanged();
+    near?.call(e.o);
+    return true;
   }
+
+  /// Told of the old id of a move that was [MoveEntry.far] and is this relay's own from now, before anything is told of
+  /// the move itself: federation says it on to other relays from then (it sets this).
+  void Function(String old)? near;
+
+  /// Whether [place] may have a far move made this relay's own today: one of the [freshADay] it may say. (Said by one
+  /// install after another, those of a stranger's relay would otherwise come in past every limit.)
+  bool _mayComeNear(String place, DateTime now) => place.isEmpty || place.endsWith('|') || _mayAdd('place:$place', freshADay, now.millisecondsSinceEpoch);
 
   ({MoveTake take, MoveEntry? entry}) _takeChecked(MoveStatement m, {required bool listed, required int at, bool far = false}) {
     final had = _by[m.o];
@@ -506,7 +520,7 @@ class Moves {
       f.renameSync(old.path);
       return;
     }
-    old.writeAsBytesSync(f.readAsBytesSync(), mode: FileMode.append, flush: true);
+    old.writeAsBytesSync([10, ...f.readAsBytesSync()], mode: FileMode.append, flush: true);
     f.deleteSync();
   }
 
@@ -612,7 +626,8 @@ class Moves {
         f.createSync();
         KeptWhole.ownerOnly(f.path);
       }
-      final out = StringBuffer();
+      // A line of its own whatever is before it: one cut short (a full disk) would take the next with it.
+      final out = StringBuffer('\n');
       for (final o in _gone) {
         out.writeln(jsonEncode({'d': o}));
       }

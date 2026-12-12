@@ -694,7 +694,7 @@ class Federation {
   /// who keeps the usernames.
   /// [moves]: the identities that moved to new keys, said to every linked relay and learnt from them.
   void bind({required bool? Function(String to, String from, List<int> packet) deliver, required bool Function(String id) isHere, bool Function(String id)? knows, bool Function(String hello)? ownNumber, Handles? handles, Moves? moves}) {
-    _moves = moves;
+    _moves = moves?..near = _strangerMoves.remove;
     _deliver = deliver;
     _isHere = isHere;
     _knows = knows ?? isHere;
@@ -1807,7 +1807,12 @@ class Federation {
     final moves = _moves;
     if (moves == null) return;
     final had = moves.of(m['o'] as String);
-    if (had != null && (had.move.sameAs(m) || (had.contest?.sameAs(m) ?? false))) return;
+    // Known: nothing to take, but one heard only from afar is this relay's own once someone here, or a relay it keeps,
+    // says it.
+    if (had != null && (had.move.sameAs(m) || (had.contest?.sameAs(m) ?? false))) {
+      if (had.far && (!from.startsWith('relay:') || _keptGiver(from.substring(6)))) moves.take(m, place: place);
+      return;
+    }
     if (from.startsWith('relay:')) {
       final who = from.substring(6);
       if (!_keptGiver(who)) {

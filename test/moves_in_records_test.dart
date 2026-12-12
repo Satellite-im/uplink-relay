@@ -73,6 +73,49 @@ void main() {
       expect(b.moves.count, 0);
     });
 
+    for (final thief in [false, true]) {
+      test('a person\'s own move is told to the other relays though a relay that isn\'t kept said ${thief ? 'a thief\'s' : 'it'} first', () async {
+        final net = FakeNet();
+        final urls = ['wss://a.test/hub', 'wss://b.test/hub'];
+        final a = TestRelay(net, 'a.test', seed: 1, keep: urls);
+        final b = TestRelay(net, 'b.test', seed: 2, keep: urls);
+        await net.pass(const Duration(seconds: 1));
+        await net.settle();
+        final h = HandRelay();
+        expect((await h.link(a))['ok'], isTrue);
+        final old = Install(), next = Install(), other = Install();
+        final mine = _move(net.clock, old: old.scalar, next: next.scalar);
+        h.say({'fed': 'move', 'entry': {'move': thief ? _move(net.clock, old: old.scalar, next: other.scalar) : mine}});
+        await pumpEventQueue();
+        await net.settle();
+        expect(a.moves.of(old.id)!.far, isTrue);
+        expect(b.moves.retired(old.id), isFalse);
+        await next.signIn(a);
+        next.say({'dir': 'move', 'move': mine});
+        await pumpEventQueue();
+        await net.settle();
+        expect(a.moves.of(old.id)!.far, isFalse);
+        expect(a.moves.of(old.id)!.contested, thief);
+        expect(b.moves.retired(old.id), isTrue, reason: 'at once');
+        expect(b.moves.of(old.id)!.contested, thief);
+      });
+    }
+
+    test('moves a relay that isn\'t kept said, said again here by one place: no more of them than it may say', () {
+      final now = DateTime.utc(2026, 12, 12);
+      final told = <String>[];
+      final m = Moves(now: () => now, freshADay: 3)..near = told.add;
+      final all = [for (var i = 0; i < 6; i++) _move(now)];
+      for (final x in all) {
+        m.merge({'move': x}, from: 'r');
+      }
+      expect(m.farCount, 6);
+      for (final x in all) {
+        expect(m.take(x, place: '203.0.113.9').take, MoveTake.repeat);
+      }
+      expect((m.farCount, told.length), (3, 3));
+    });
+
     test('a move had only from a relay that isn\'t kept isn\'t said to a kept one that sends them something; a person\'s own is', () async {
       final net = FakeNet();
       final urls = ['wss://a.test/hub', 'wss://b.test/hub'];
@@ -194,7 +237,7 @@ void main() {
         expect(moves.take(m).take, MoveTake.fresh);
       }
       expect(file('moves.json').existsSync(), isFalse);
-      expect(file('moves-new.log').readAsLinesSync(), hasLength(20));
+      expect(file('moves-new.log').readAsLinesSync().where((l) => l.isNotEmpty), hasLength(20));
       if (!Platform.isWindows) expect(file('moves-new.log').statSync().mode & 0x1ff, 0x180);
       // Stopped dead here, its last line half written: read back by the next start, which makes the file whole.
       file('moves-new.log').writeAsStringSync('{"e":{"move":{"o', mode: FileMode.append);
@@ -221,6 +264,27 @@ void main() {
       expect(again.of(b['o'] as String)!.contest!.n, c['n']);
       expect(again.of(d['o'] as String)!.wasnt, 'a' * 32);
       moves.flush();
+    });
+
+    test('a line cut short by a full disk takes no other with it', () {
+      final dir = Directory.systemTemp.createTempSync('torn');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final now = DateTime.utc(2026, 12, 12);
+      Moves open() {
+        final m = Moves(dataDir: dir, now: () => now);
+        m.listen((_, _) => m.save());
+        return m..load();
+      }
+
+      final m = open();
+      m.take(_move(now));
+      File('${dir.path}/moves-new.log').writeAsStringSync('{"e":{"move":{"o', mode: FileMode.append);
+      m.take(_move(now));
+      // Nor where they are set aside after it.
+      File('${dir.path}/moves-new.log').copySync('${dir.path}/moves-new.old.log');
+      File('${dir.path}/moves-new.old.log').writeAsStringSync('{"e":{"mo', mode: FileMode.append);
+      expect(open().count, 2);
+      m.flush();
     });
 
     test('lines set aside by a write that never finished are read before those after them', () {
