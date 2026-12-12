@@ -117,6 +117,8 @@ void main() {
     // The same six digits on both screens.
     expect(Accounts.checkCode(req, fresh.id), matches(RegExp(r'^\d{6}$')));
     expect(Accounts.checkCode(req, Who().id), isNot(Accounts.checkCode(req, fresh.id)));
+    // The same as the app and the extension make (their tests hold this one too).
+    expect(Accounts.checkCode('00112233445566778899aabbccddeeff', 'ffeeddccbbaa99887766554433221100'), '296919');
   });
 
   test('approved by a device: the asker is told, the blob is handed to it once, and to nobody else', () async {
