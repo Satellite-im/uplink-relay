@@ -57,8 +57,22 @@ class NamesChain {
   final List<_Write> _writes = [];
   final Map<String, String> _on = {};
   final Map<String, ({NameStatus status, DateTime at})> _status = {};
+  // When each write was let through, by identity and in all, for the day's caps ([_room]). Kept in names_chain.json
+  // since the audit of 2026-12-11 (L18): in memory alone, every restart gave each identity three more transactions at
+  // the payer's cost and started the 2000 again.
   final Map<String, List<DateTime>> _byId = {};
   final List<DateTime> _all = [];
+
+  /// Identities with a [write] being looked at now: a second from the same one is `busy` (L18).
+  final Set<String> _writing = {};
+
+  /// When each identity last had the chain read for a write whose signature could not be checked first ([write]).
+  final Map<String, List<DateTime>> _unproven = {};
+
+  /// How many such reads an identity may have in an hour. An app asks `name` (which keeps the nonce here ten minutes)
+  /// and then signs, so its signature is checked with no read at all; one that signs later than that, or after
+  /// another relay wrote for it, is the rare honest case, a few times a day at the very most.
+  static const unprovenAnHour = 6;
   Timer? _timer;
   Future<void>? _ticking;
 
@@ -191,19 +205,40 @@ class NamesChain {
   Future<String?> write(String id, int op, String nameKey, List<int> key, int deadline, List<int> sig) async {
     final now = _now().millisecondsSinceEpoch ~/ 1000;
     if (deadline <= now + 60 || deadline > now + 7 * 86400) return 'deadline';
-    if (_pendingFor(id) != null) return 'busy';
-    final status = await statusOf(id, nameKey, fresh: true);
-    if (status == null) return 'chain';
-    if (op == claimOp && status.on) return 'held';
-    if (op == claimOp && status.other) return 'taken';
-    if (op == releaseOp && !status.on) return 'not-held';
-    final nk = Eip712.unhex(nameKey);
-    if (!signed(op: op, nameKey: nk, key: key, nonce: status.nonce, deadline: deadline, sig: sig)) return 'signature';
-    if (!_room(id)) return 'limit';
-    final call = op == claimOp ? claimCall(nk, key, deadline, sig) : releaseCall(nk, key, deadline, sig);
-    _add(_Write(kind: op == claimOp ? 'claim' : 'release', id: id, nameKey: nameKey, call: Eip712.hex0x(call), at: _now().millisecondsSinceEpoch, gas: op == claimOp ? config.claimGas : config.releaseGas));
-    _status.remove(id);
-    return null;
+    // One at a time for an identity, said before anything is waited for: two of the same claim said at once both
+    // passed this look, both were sent, and the second reverted at the payer's cost (audit of 2026-12-11, L18).
+    if (_pendingFor(id) != null || !_writing.add(id)) return 'busy';
+    try {
+      final nk = Eip712.unhex(nameKey);
+      // The signature is checked before the chain is read, against the nonce last read for this identity (what
+      // `name` told the app, which it then signed). Before (L18) every write, signed or not, cost two reads of the
+      // chain first. Where no nonce is kept here, or the signature isn't over the kept one (the nonce moved on:
+      // another relay wrote for it), only the chain can say, and an identity gets [unprovenAnHour] such reads.
+      final kept = _status[id];
+      final proven = kept != null && kept.status.nameKey == nameKey && signed(op: op, nameKey: nk, key: key, nonce: kept.status.nonce, deadline: deadline, sig: sig);
+      if (!proven) {
+        final at = _now();
+        final reads = _unproven[id] ??= [];
+        reads.removeWhere((t) => at.difference(t) >= const Duration(hours: 1));
+        if (reads.length >= unprovenAnHour) return 'signature';
+        reads.add(at);
+        if (_unproven.length > 20000) _unproven.remove(_unproven.keys.first);
+      }
+      final status = await statusOf(id, nameKey, fresh: true);
+      if (status == null) return 'chain';
+      if (op == claimOp && status.on) return 'held';
+      if (op == claimOp && status.other) return 'taken';
+      if (op == releaseOp && !status.on) return 'not-held';
+      if (!signed(op: op, nameKey: nk, key: key, nonce: status.nonce, deadline: deadline, sig: sig)) return 'signature';
+      if (_pendingFor(id) != null) return 'busy';
+      if (!_room(id)) return 'limit';
+      final call = op == claimOp ? claimCall(nk, key, deadline, sig) : releaseCall(nk, key, deadline, sig);
+      _add(_Write(kind: op == claimOp ? 'claim' : 'release', id: id, nameKey: nameKey, call: Eip712.hex0x(call), at: _now().millisecondsSinceEpoch, gas: op == claimOp ? config.claimGas : config.releaseGas));
+      _status.remove(id);
+      return null;
+    } finally {
+      _writing.remove(id);
+    }
   }
 
   /// A move settled here: its statement goes on the chain, where the old id holds a name there (the call tried first
@@ -331,6 +366,19 @@ class NamesChain {
       _on
         ..clear()
         ..addAll((j['on'] as Map? ?? const {}).cast<String, String>());
+      // The day's caps (L18); a file from before has none, and starts as it always did.
+      final cutoff = _now().subtract(const Duration(days: 1));
+      _all.clear();
+      _byId.clear();
+      final sent = j['sent'];
+      if (sent is Map) {
+        for (final e in sent.entries) {
+          final times = [for (final t in (e.value is List ? e.value as List : const [])) if (t is int) DateTime.fromMillisecondsSinceEpoch(t)].where((t) => !t.isBefore(cutoff)).toList();
+          if (e.key is String && times.isNotEmpty) _byId[e.key as String] = times;
+          _all.addAll(times);
+        }
+        _all.sort();
+      }
     } catch (e) {
       stderr.writeln('names chain: names_chain.json unreadable: $e');
     }
@@ -340,7 +388,11 @@ class NamesChain {
     final f = _file;
     if (f == null) return;
     final tmp = File('${f.path}.tmp');
-    tmp.writeAsStringSync(jsonEncode({'writes': writes, 'on': _on}));
+    // `sent`: when each identity's writes of the last day were let through (the caps; all of them together are the
+    // whole day's). A build from before reads `writes` and `on` and leaves this be.
+    final cutoff = _now().subtract(const Duration(days: 1));
+    final sent = {for (final e in _byId.entries) if (e.value.any((t) => !t.isBefore(cutoff))) e.key: [for (final t in e.value) if (!t.isBefore(cutoff)) t.millisecondsSinceEpoch]};
+    tmp.writeAsStringSync(jsonEncode({'writes': writes, 'on': _on, 'sent': sent}));
     tmp.renameSync(f.path);
   }
 
