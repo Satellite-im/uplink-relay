@@ -390,7 +390,7 @@ Future<void> _main(List<String> args) async {
     stderr.writeln('relay: usernames stay off the chain: the contract isn\'t an address, or its registrar\'s key (GHOST_NAMES_REGISTRAR_KEY_FILE) is missing or does another job');
   }
   final ownRegistrar = namesConfig?.registrarKey;
-  final registrar = ownRegistrar == null ? payer : PayerKey(chainId: namesConfig!.chainId, rpc: namesConfig.rpc, key: ownRegistrar);
+  final registrar = ownRegistrar == null ? payer : PayerKey(chainId: namesConfig!.chainId, rpc: namesConfig.rpc, key: ownRegistrar, maxGwei: ChainFees.maxGweiFrom(env));
   final namesChain = v2 == null || namesConfig == null ? null : NamesChain(config: namesConfig, rpc: RpcNamesChain(namesConfig.rpc), payer: registrar!, dataDir: data, say: handles.sayTo);
   if (namesChain != null) {
     handles.namesChain = namesChain;
