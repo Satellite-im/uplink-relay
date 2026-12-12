@@ -2926,6 +2926,15 @@ class Federation {
   /// Whether the link numbered [n] is up, for a connection on it ([onGuest]).
   bool guestLinkOpen(int n) => _links.any((l) => l.n == n && l.socket.isOpen);
 
+  /// How the words that open a connection on the rooms' relay begin (hub.dart writes them, `present` first).
+  static const _present = '{"present":true';
+
+  /// What stands for [place] in what this relay says to the rooms' relay: 16 hex digits of the SHA-256 of a secret made
+  /// as this relay starts, then the place. The same place gives the same mark until this relay starts again; nobody
+  /// without the secret can tell which address it is, or try addresses against it.
+  String placeMark(String place) => hexOf(sha256([..._placeSecret, ...utf8.encode(place)]).sublist(0, 8));
+  late final List<int> _placeSecret = [for (var i = 0; i < 32; i++) _random.nextInt(256)];
+
   static List<int> _said(Object data) => data is String ? [0, ...utf8.encode(data)] : [1, ...(data as List<int>)];
   static Object? _unsaid(List<int> bytes) {
     if (bytes.isEmpty) return null;
@@ -2942,11 +2951,22 @@ class Federation {
 
   /// What the connection numbered [u] here ([id], its [device]) said about rooms, sent to the rooms' relay over the
   /// link numbered [over], the one it signed in over ([homeLinkNumber]). False where that link is gone.
-  bool roomTo(int u, String id, String device, Object data, {required int over}) {
+  ///
+  /// [place] is the place that connection is counted by here ([Hub.placeOf]). The rooms' relay sees every such
+  /// connection as coming from this relay, and so could hold none of them to what one place may do there (audit of
+  /// 2026-12-11): what opens the connection there (`{"present": true, ...}`) carries `g`, [placeMark] of the place, so
+  /// the rooms' relay can tell this relay's places apart without learning anyone's address. A rooms' relay from before
+  /// reads past it.
+  bool roomTo(int u, String id, String device, Object data, {required int over, String place = ''}) {
     final link = _homeLinkNumbered(over);
     if (link == null) return false;
     final dev = utf8.encode(device);
     if (dev.length > 255) return false;
+    if (place.isNotEmpty && data is String && data.startsWith(_present) && data.length <= 4096) {
+      try {
+        data = jsonEncode({...(jsonDecode(data) as Map), 'g': placeMark(place)});
+      } catch (_) {}
+    }
     try {
       link.socket.add(Uint8List.fromList([roomOut, ..._u(u), ..._unhex(id), dev.length, ...dev, ..._said(data)]));
       link.used = _now();
@@ -3002,7 +3022,24 @@ class Federation {
       return;
     }
     final said = _unsaid(data.sublist(22 + len));
-    if (said != null) onGuest(link.n, u, id, device, said);
+    if (said == null) return;
+    // Where it is from, for the hub to count it by: the relay it is on, then the mark that relay gave its place
+    // (`g`, in the words that open the connection: [roomTo]); nothing after the `|` where it gave none (a relay from
+    // before, or words that open nothing), which the hub takes as a place it doesn't know.
+    var place = '${link.id}|';
+    if (said is String && said.startsWith(_present) && said.length <= 4096) {
+      try {
+        final g = (jsonDecode(said) as Map)['g'];
+        if (_hex(g, 16)) place = '${link.id}|$g';
+      } catch (_) {}
+    }
+    // A hub that takes the place takes it by name (`{String place}`); one from before is told as before.
+    final told = onGuest;
+    if (told is void Function(int, int, String, String, Object, {String place})) {
+      told(link.n, u, id, device, said, place: place);
+    } else {
+      told(link.n, u, id, device, said);
+    }
   }
 
   // --- what a linked relay says ---------------------------------------------------------------------------------------
