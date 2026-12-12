@@ -416,7 +416,12 @@ class Accounts {
 
     final key = '$id|$address';
     final refused = _refused[key];
-    if (refused != null && now.difference(refused) <= refusedFor) return no(refusedWords);
+    if (refused != null && now.difference(refused) <= refusedFor) {
+      if (!quiet) return no(refusedWords);
+      // Only a right password can have been refused: answered as a wrong one is, and no device told.
+      tell({'dir': 'acct-get', 'name': said['name'], 'wait': true, 'req': _quietReq(key, now).req});
+      return false;
+    }
     final devices = account['devices'];
     final owner = account['id'] as String;
     // Asked before with nobody left to approve ([laterFor]): let in once its wait is over, whatever is listed now.
@@ -465,7 +470,7 @@ class Accounts {
         return false;
       }
       final about = said['ask'];
-      ask = _asks[req] = _Ask(req, address, id, about is Map ? _short(about['n'], 60) : '', about is Map ? _short(about['p'], 20) : '', at, tell);
+      ask = _asks[req] = _Ask(req, address, id, about is Map ? _short(about['n'], 60) : '', about is Map ? _short(about['p'], 20) : '', at, tell, quiet: quiet);
       _say('${address.substring(0, 8)} a sign-in waits for a device');
       _tellAll(owner, ask.said);
     } else {
@@ -955,9 +960,13 @@ class Accounts {
           _asks.remove(req);
           (ok ? _approved : _refused)['$by|$address'] = now;
           _say('${address.substring(0, 8)} a sign-in ${ok ? 'approved' : 'refused'} by a device');
-          try {
-            ask.tell({'dir': 'acct-go', 'req': req, 'ok': ok});
-          } catch (_) {}
+          // On an account with a number a refusal is not said to the asker: only a right password reaches a device, so
+          // it would say the password was right. To the asker it is as if nobody had answered.
+          if (ok || !ask.quiet) {
+            try {
+              ask.tell({'dir': 'acct-go', 'req': req, 'ok': ok});
+            } catch (_) {}
+          }
           _tellAll(id, {'dir': 'acct-ask', 'a': address, 'req': req, 'done': ok ? 'approved' : 'refused'});
           tell({'dir': 'acct-answer', 'a': address, 'req': req, 'ok': ok});
         case 'acct-seed':
@@ -1210,7 +1219,7 @@ class Accounts {
 
 /// A sign-in by password waiting for one of the account's devices to answer ([Accounts._wait]).
 class _Ask {
-  _Ask(this.req, this.a, this.by, this.n, this.p, this.at, this.tell);
+  _Ask(this.req, this.a, this.by, this.n, this.p, this.at, this.tell, {required this.quiet});
 
   /// Its name (`req`), the account's address, and the hub's name for the asking connection.
   final String req;
@@ -1221,6 +1230,9 @@ class _Ask {
   final String n;
   final String p;
   final DateTime at;
+
+  /// Whether the asker was told nothing of its password ([Accounts._wait]'s `quiet`): then not of a refusal either.
+  final bool quiet;
 
   /// Says something to the asking connection (its latest).
   void Function(Map<String, Object?>) tell;

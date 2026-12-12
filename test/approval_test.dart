@@ -349,6 +349,30 @@ void main() {
     }
   });
 
+  // The relay audit's review of this (2026-12-12): only a right password reaches a device, so a refusal said it was one.
+  test('a verified number, refused by a device: the asker is told nothing, then or on its next tries, and the code still signs it in', () async {
+    final maya = await account('maya', number: '+1 415 555 0100');
+    final phone = deviceOf(maya);
+    final fresh = Who(), guesser = Who();
+    Map<String, Object?> get(String auth) => {'dir': 'acct-get', 'name': 'maya', 'auth': auth, 'wait': true};
+    final real = await ask(fresh.id, get(right));
+    final guess = await ask(guesser.id, get(wrong));
+    expect(await ask(maya.id, answer(maya, real['req'] as String, fresh.id, false, at: clock)), containsPair('ok', false));
+    expect(phone.last, containsPair('done', 'refused'));
+    expect(heard[fresh.id], [real], reason: 'no word of the refusal');
+    // Soon after, and once its ten minutes are over: answered as the one who never had it right.
+    for (final later in const [Duration(minutes: 2), Duration(minutes: 12)]) {
+      clock = clock.add(later);
+      final again = await ask(fresh.id, get(right)), other = await ask(guesser.id, get(wrong));
+      expect(again.keys.toList(), other.keys.toList());
+      expect([again['wait'], again['req'] == real['req']], [other['wait'], other['req'] == guess['req']]);
+    }
+    expect(phone.where((m) => m['done'] == null), hasLength(1), reason: 'refused, it is not shown again for an hour');
+    // The phone's code is the way in, as ever.
+    expect(await ask(fresh.id, {'dir': 'acct-text', 'name': 'maya', 'number': '+14155550100'}), containsPair('sent', true));
+    expect((await ask(fresh.id, {'dir': 'acct-get', 'name': 'maya', 'number': '+14155550100', 'code': texts.sent['+14155550100'], 'auth': right}))['blob'], pwBlob('PW'));
+  });
+
   test('a device that connects while a sign-in waits is told of it; after ten minutes it is gone and the devices hear so', () async {
     final maya = await account('maya');
     final fresh = Who();
