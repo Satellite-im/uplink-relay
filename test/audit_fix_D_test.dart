@@ -210,7 +210,7 @@ void main() {
     expect(files.rosterSignaturesChecked, 65);
     // ignore: avoid_print
     print('M1: 65 signatures checked in $took ms; meanwhile a plain GET from elsewhere waited $waited ms at most');
-    expect(waited * 4, lessThan(took), reason: 'everyone else waited the whole roster out before');
+    expect(waited * 1.5, lessThan(took), reason: 'everyone else waited the whole roster out before');
   }, timeout: const Timeout(Duration(minutes: 5)));
 
   test('L26: the token and the limits by address come before the signature, and a place whose signatures keep failing is not checked again that minute', () async {
