@@ -10,7 +10,10 @@ import 'dart:typed_data';
 import 'package:ghost_relay/held_store.dart';
 import 'package:ghost_relay/hub.dart';
 import 'package:ghost_relay/p256.dart';
+import 'package:ghost_relay/peek.dart';
+import 'package:ghost_relay/pushes.dart';
 import 'package:ghost_relay/relay.dart';
+import 'package:ghost_relay/ws_door.dart';
 import 'package:test/test.dart';
 
 final _rnd = Random(1211);
@@ -286,5 +289,355 @@ void main() {
       expect(seen, {for (final e in frames.entries) e.key: e.value.length});
       expect(again.read(frames.keys), frames);
     });
+  });
+
+  // ------------------------------------------------------------------------------------------------------------------
+  test('M9 made-up admin lists are checked as far as a connection\'s allowance goes and no further; a good list is checked once and remembered', () async {
+    var clock = DateTime(2026, 12, 11, 12);
+    final hub = await start(Hub(now: () => clock));
+    final owner = _Install(), admin = _Install();
+    await owner.connect(url, from: '10.9.0.1');
+    final base = _bytes(16), room = Hub.anchoredName(base, owner.key), ownerHex = _hex(owner.key);
+    expect((await owner.join(room, _token(), ro: {'base': _hex(base), 'owner': ownerHex}))['ok'], isTrue);
+    // Three lists of 200 names nobody has, each with 64 random bytes for a signature: 600 checks asked for, 400 allowed.
+    for (var i = 0; i < 3; i++) {
+      owner.ws.add(jsonEncode({'anchor': room, 'g': {for (var i = 0; i < 200; i++) _name(): _hex(_bytes(64))}}));
+    }
+    final grant = _hex(P256.sign(owner.scalar, Hub.grantMessage(ownerHex, admin.id), _bytes(32)));
+    owner.ws.add(jsonEncode({'anchor': room, 'g': {admin.id: grant}}));
+    await owner.ping();
+    expect(hub.writersIn(room), isNot(contains(admin.id)), reason: 'the allowance is spent: nothing more is checked for this connection now');
+    // A while on it has some again, and the good grant is taken; said again by anyone, it costs no check at all.
+    clock = clock.add(const Duration(minutes: 2));
+    owner.ws.add(jsonEncode({'anchor': room, 'g': {admin.id: grant}}));
+    await owner.ping();
+    expect(hub.writersIn(room), contains(admin.id));
+  }, timeout: const Timeout(Duration(minutes: 10)));
+
+  test('M10 a full store: the place that is filling it keeps no more, and with places unknown the room with the most bytes pays, never a small one', () async {
+    final hub = await start(Hub(roomKeepBytes: 100000));
+    final ana = _Install(), stranger = _Install();
+    await ana.connect(url, from: '10.1.0.1');
+    await stranger.connect(url, from: '10.1.0.2');
+    final room = _name(), token = _token();
+    await ana.join(room, token);
+    for (var i = 0; i < 50; i++) {
+      ana.kept(room, _bytes(100));
+    }
+    await ana.ping();
+    expect(hub.keptIn(room), 50);
+    // The stranger: three packets of 10 KB in each of forty rooms of their own, 1.2 MB where 100 KB is kept.
+    for (var r = 0; r < 40; r++) {
+      final own = _name();
+      await stranger.join(own, _token());
+      for (var i = 0; i < 3; i++) {
+        stranger.kept(own, _bytes(10000));
+      }
+    }
+    await stranger.ping();
+    expect(hub.keptIn(room), 50, reason: 'the busiest room there is loses nothing to it');
+    expect(hub.keptBytes, lessThanOrEqualTo(100000));
+
+    // Places unknown (another relay's copies): the room with the most bytes loses its oldest, not the one with the most packets.
+    final two = Hub(roomKeepBytes: 100000)..start();
+    final from = _bytes(16), hash = _token(), at = DateTime.now().subtract(const Duration(minutes: 1));
+    final small = _name(), big = _name();
+    for (var i = 0; i < 50; i++) {
+      two.keepCopy(small, hash, _roomFrame(small, from, _bytes(100)), at);
+    }
+    for (var i = 0; i < 12; i++) {
+      two.keepCopy(big, hash, _roomFrame(big, from, _bytes(10000)), at);
+    }
+    expect(two.keptIn(small), 50);
+    expect(two.keptIn(big), lessThan(12));
+    two.stop();
+  }, timeout: const Timeout(Duration(minutes: 10)));
+
+  test('M11 one sender fills three quarters of a mailbox and one place a quarter of what is held; a friend\'s word is still kept', () async {
+    final hub = await start(Hub(heldBytes: 400000));
+    final stranger = _Install(), friend = _Install(), ben = _Install();
+    await stranger.connect(url, from: '10.2.0.1');
+    await friend.connect(url, from: '10.2.0.2');
+    for (var i = 1; i <= 1600; i++) {
+      stranger.ws.add(Uint8List.fromList([Hub.toPeer, ...(ByteData(4)..setUint32(0, i)).buffer.asUint8List(), ..._unhex(ben.id), 7]));
+    }
+    await stranger.ping();
+    expect(stranger.all.where((m) => m.containsKey('ack')).length, lessThanOrEqualTo(1500));
+    expect(stranger.all.where((m) => m['err'] == 'full'), isNotEmpty, reason: 'told what it always was');
+    expect((await friend.send(ben.id, [1, 2, 3], seq: 5000))['ack'], 5000, reason: 'there is room for someone else');
+    // And of everything held: the stranger's place is at its quarter (100,000 counted, each packet with its 256).
+    expect((await stranger.send(_name(), _bytes(40000), seq: 6000)).containsKey('nak'), isTrue, reason: 'its place holds its share already');
+    expect((await friend.send(_name(), _bytes(40000), seq: 6001))['ack'], 6001);
+    expect(hub.holding, lessThanOrEqualTo(400000));
+  }, timeout: const Timeout(Duration(minutes: 10)));
+
+  test('M12 one connection is in 2,000 rooms at the most; the next is refused it, and someone else opens one', () async {
+    await start(Hub());
+    final greedy = _Install(), other = _Install();
+    await greedy.connect(url);
+    await other.connect(url);
+    final token = _token();
+    for (var i = 0; i < Hub.maxRoomsEach; i++) {
+      greedy.ws.add(jsonEncode({'join': _name(), 'token': token}));
+    }
+    await greedy.ping();
+    expect(greedy.all.where((m) => m['ok'] == true).length, Hub.maxRoomsEach);
+    final last = await greedy.join(_name(), token);
+    expect([last['ok'], last['err']], [false, 'full']);
+    expect((await other.join(_name(), token))['ok'], isTrue);
+  }, timeout: const Timeout(Duration(minutes: 10)));
+
+  test('M14 connections dripping long messages are ended once the budget is full, and what is held is handed over', () async {
+    var clock = DateTime(2026, 12, 11);
+    final wire = WireBudget(most: 2 << 20, now: () => clock);
+    final hub = await start(Hub(wire: wire));
+    final away = _Install(), friend = _Install();
+    await friend.connect(url);
+    for (var i = 1; i <= 20; i++) {
+      await friend.send(away.id, _bytes(1000), seq: i);
+    }
+    expect(hub.heldFor(away.id), 20);
+    final drips = <Socket>[];
+    addTearDown(() {
+      for (final s in drips) {
+        s.destroy();
+      }
+    });
+    Uint8List frame(int op, List<int> payload, {int? declared}) {
+      final n = declared ?? payload.length;
+      final head = n < 126 ? [0x80 | op, 0x80 | n] : n < 65536 ? [0x80 | op, 0x80 | 126, n >> 8, n & 255] : [0x80 | op, 0x80 | 127, 0, 0, 0, 0, (n >> 24) & 255, (n >> 16) & 255, (n >> 8) & 255, n & 255];
+      return Uint8List.fromList([...head, 0, 0, 0, 0, ...payload]);
+    }
+
+    Future<void> until(bool Function() so) async {
+      for (var i = 0; i < 1200 && !so(); i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      expect(so(), isTrue);
+    }
+
+    // Six connections each begin a message that says it is a megabyte: 500 KB at once, then 17 KB a second, so none
+    // is ever stalled and none holds a large share.
+    const each = 500000, step = 17000, conns = 6;
+    for (var i = 0; i < conns; i++) {
+      final s = await Socket.connect(InternetAddress.loopbackIPv4, port);
+      drips.add(s);
+      s.listen((_) {}, onError: (_) {});
+      unawaited(s.done.catchError((_) => s));
+      s.write('GET /relay/${_name()} HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n');
+      s.add(frame(1, utf8.encode(jsonEncode({'auth': _token(), 'role': 'phone'}))));
+      s.add(frame(2, Uint8List(each), declared: 1 << 20));
+    }
+    await until(() => wire.used >= conns * each);
+    expect((await away.connect(url))['held'], 20);
+    for (var r = 1; r <= 8 && wire.ended == 0; r++) {
+      for (final s in drips) {
+        s.add(Uint8List(step));
+      }
+      await until(() => wire.used >= conns * (each + r * step) || wire.ended > 0);
+      clock = clock.add(const Duration(seconds: 1));
+      wire.sweep();
+    }
+    expect(wire.ended, greaterThan(0), reason: 'the messages that had been coming longest went, to make room');
+    await away.got(20);
+    expect(wire.used, lessThanOrEqualTo(wire.most));
+
+    // And one place's unfinished messages together: past its share, the connection that takes it there is ended.
+    final shared = WireBudget();
+    final a = shared.open(() {}, place: '10.4.0.1'), b = shared.open(() {}, place: '10.4.0.1'), c = shared.open(() {}, place: '10.4.0.2');
+    expect(a.incoming(shared.inShare - 1000), isTrue);
+    expect(c.incoming(900000), isTrue, reason: 'another place');
+    expect(b.incoming(2000), isFalse, reason: 'past the place\'s share');
+    expect([a.gone, b.gone, c.gone], [false, true, false]);
+    expect(shared.inFrom('10.4.0.1'), shared.inShare - 1000);
+  }, timeout: const Timeout(Duration(minutes: 10)));
+
+  test('M15 a refused connection\'s further hellos are not read; a place has a quarter of the connections; its bad hellos are counted', () async {
+    final hub = await start(Hub(maxConnections: 8));
+    // Twenty hellos that don't check out, sent in one go on one connection: one is looked at.
+    final bad = _Install();
+    final ws = await WebSocket.connect(url, headers: {'x-forwarded-for': '10.5.0.1'});
+    final done = Completer<void>();
+    var first = true;
+    ws.listen((d) {
+      if (!first) return;
+      first = false;
+      for (var i = 0; i < 20; i++) {
+        ws.add(jsonEncode({'id': bad.id, 'key': base64Encode(bad.key), 'sig': base64Encode(_bytes(64))}));
+      }
+    }, onDone: done.complete);
+    await done.future.timeout(const Duration(minutes: 2));
+    expect(ws.closeCode, 4400);
+    expect(hub.helloFails('10.5.0.1'), 1, reason: 'twenty were checked, one after another, as audited');
+
+    // Two connections from one place where eight may be open; a third is refused, and another place comes in.
+    final one = _Install(), two = _Install(), three = _Install(), elsewhere = _Install();
+    await one.connect(url, from: '10.5.0.2');
+    await two.connect(url, from: '10.5.0.2');
+    final refused = await WebSocket.connect(url, headers: {'x-forwarded-for': '10.5.0.2'});
+    final closed = Completer<void>();
+    refused.listen((_) {}, onDone: closed.complete);
+    await closed.future.timeout(const Duration(minutes: 2));
+    expect(refused.closeCode, 4503);
+    expect((await elsewhere.connect(url, from: '10.5.0.3'))['ok'], isTrue);
+    await one.ws.close();
+    for (var i = 0; i < 100 && hub.connected > 2; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+    expect((await three.connect(url, from: '10.5.0.2'))['ok'], isTrue, reason: 'once one of its own has gone');
+  }, timeout: const Timeout(Duration(minutes: 10)));
+
+  test('M15 a place that sent many bad hellos has its next ones checked a little apart; they are still let in, and elsewhere nobody waits', () async {
+    var clock = DateTime(2026, 12, 11, 12);
+    final hub = await start(Hub(now: () => clock));
+    for (var i = 0; i < 35; i++) {
+      final bad = _Install();
+      final ws = await WebSocket.connect(url, headers: {'x-forwarded-for': '10.6.0.1'});
+      final done = Completer<void>();
+      var first = true;
+      ws.listen((d) {
+        if (!first) return;
+        first = false;
+        ws.add(jsonEncode({'id': bad.id, 'key': base64Encode(bad.key), 'sig': base64Encode(_bytes(64))}));
+      }, onDone: done.complete);
+      await done.future.timeout(const Duration(minutes: 2));
+    }
+    expect(hub.helloFails('10.6.0.1'), 35);
+    expect((await _Install().connect(url, from: '10.6.0.1'))['ok'], isTrue, reason: 'someone honest at that place signs in, after their turn');
+    expect((await _Install().connect(url, from: '10.6.0.2'))['ok'], isTrue);
+    clock = clock.add(const Duration(minutes: 5));
+    expect((await _Install().connect(url, from: '10.6.0.1'))['ok'], isTrue);
+    expect(hub.helloFails('10.6.0.1'), 0, reason: 'forgotten with time');
+  }, timeout: const Timeout(Duration(minutes: 10)));
+
+  test('L9 an empty room is still its token\'s: one who knows only its name is refused, its members come back, and what it kept is there', () async {
+    final hub = await start(Hub());
+    final member = _Install(), squatter = _Install(), back = _Install();
+    final room = _name(), token = _token();
+    await member.connect(url);
+    await member.join(room, token);
+    for (var i = 0; i < 5; i++) {
+      member.kept(room, [i, i, i]);
+    }
+    await member.ping();
+    await member.ws.close();
+    await member.closed.future;
+    await squatter.connect(url);
+    final taken = await squatter.join(room, _token());
+    expect([taken['ok'], taken['err']], [false, 'refused']);
+    await back.connect(url);
+    expect((await back.join(room, token, after: 0))['ok'], isTrue);
+    await back.got(5);
+    expect(hub.keptIn(room), 5);
+    // A room that keeps nothing (a call's) is remembered a day after it empties.
+    final call = _name();
+    await back.join(call, token);
+    back.ws.add(jsonEncode({'leave': call}));
+    await back.ping();
+    expect((await squatter.join(call, _token()))['ok'], isFalse);
+    expect((await back.join(call, token))['ok'], isTrue);
+  });
+
+  test('L10 reactions put out reactions, never posts: 5,000 of them leave a room\'s posts where they were', () async {
+    final hub = await start(Hub());
+    final owner = _Install(), reader = _Install(), later = _Install();
+    final room = _name(), token = _token();
+    await owner.connect(url);
+    await reader.connect(url);
+    await owner.join(room, token);
+    await reader.join(room, token);
+    for (var i = 0; i < 10; i++) {
+      owner.kept(room, [1, 2, 3, i]);
+    }
+    await owner.ping();
+    for (var i = 0; i < 5000; i++) {
+      reader.react(room, [9, i & 255]);
+    }
+    await reader.ping();
+    expect(hub.keptIn(room), 10 + Hub.roomKeepFrames ~/ 2);
+    await later.connect(url);
+    await later.join(room, token, after: 0);
+    await later.got(10);
+    expect([for (final f in later.frames.take(10)) f[0]], List.filled(10, Hub.toRoom), reason: 'the owner\'s ten posts, first as they came');
+  }, timeout: const Timeout(Duration(minutes: 10)));
+
+  test('L11 a packet to someone invisible is answered as kept for them, and handed to them all the same', () async {
+    await start(Hub());
+    final hidden = _Install(), other = _Install();
+    await hidden.connect(url, mode: 'invisible');
+    await other.connect(url);
+    expect(await other.send(hidden.id, [4, 5, 6]), {'ack': 1, 'here': false});
+    await hidden.got(1);
+    expect(hidden.frames.single.sublist(17), [4, 5, 6]);
+  });
+
+  test('L13 an install keeps eight devices\' tokens at the most, and the file is its owner\'s alone to read', () {
+    final pushes = Pushes(dataDir: tmp);
+    final id = _name();
+    for (var i = 0; i < 60; i++) {
+      pushes.said(id, {'apns': _hex(_bytes(32))}, device: 'made-up-$i');
+    }
+    expect(pushes.registered, Pushes.devicesMost);
+    pushes.flush();
+    expect(Pushes(dataDir: tmp).registered, Pushes.devicesMost);
+    if (!Platform.isWindows) expect(FileStat.statSync('${tmp.path}/pushes.json').mode & 0x1ff, 0x180);
+  });
+
+  test('L14 a channel only one end was ever in is not written down or kept; a pairing\'s own is', () async {
+    var r = Relay(dataDir: tmp);
+    var p = await r.start(port: 0);
+    Future<WebSocket> end(String channel, String token, String role) async {
+      final ws = await WebSocket.connect('ws://127.0.0.1:$p/relay/$channel');
+      final ok = Completer<Map>();
+      ws.listen((d) {
+        if (d is String && !ok.isCompleted) ok.complete(jsonDecode(d) as Map);
+      }, onDone: () {
+        if (!ok.isCompleted) ok.complete({'ok': false, 'code': ws.closeCode});
+      });
+      ws.add(jsonEncode({'auth': token, 'role': role}));
+      expect((await ok.future.timeout(const Duration(minutes: 1)))['ok'], isTrue);
+      return ws;
+    }
+
+    final lonely = [for (var i = 0; i < 30; i++) _name()], paired = _name(), token = _token();
+    for (final c in lonely) {
+      await (await end(c, _token(), 'phone')).close();
+    }
+    final phone = await end(paired, token, 'phone'), desk = await end(paired, token, 'desk');
+    await phone.close();
+    await desk.close();
+    await r.stop();
+    final file = File('${tmp.path}/channels.json').readAsStringSync();
+    expect(file, contains(paired));
+    for (final c in lonely) {
+      expect(file, isNot(contains(c)));
+    }
+    if (!Platform.isWindows) expect(FileStat.statSync('${tmp.path}/channels.json').mode & 0x1ff, 0x180, reason: 'L23');
+    r = Relay(dataDir: tmp);
+    p = await r.start(port: 0);
+    expect(r.channelCount, 1);
+    await r.stop();
+  });
+
+  test('the preview door answers a request with two X-Forwarded-For lines, and L23: the held store\'s files are their owner\'s alone', () async {
+    final r = Relay(peek: Peek(lookup: (_) async => const []));
+    final p = await r.start(port: 0);
+    addTearDown(r.stop);
+    final s = await Socket.connect(InternetAddress.loopbackIPv4, p);
+    final got = s.cast<List<int>>().transform(latin1.decoder).join();
+    s.write('GET /peek?u=https%3A%2F%2Fnowhere.invalid%2F HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-For: 1.2.3.4\r\nX-Forwarded-For: 5.6.7.8\r\nConnection: close\r\n\r\n');
+    await s.flush();
+    expect((await got.timeout(const Duration(minutes: 1))).split('\r\n').first, contains('502'), reason: 'answered (nothing is at that name), where it threw and was never answered');
+
+    final hub = Hub(dataDir: tmp, keepHeld: true)..start();
+    hub.holdCopy(_name(), _mailFrame(_bytes(16), [1]));
+    hub.stop();
+    if (!Platform.isWindows) {
+      final files = Directory('${tmp.path}/held').listSync().whereType<File>().toList();
+      expect(files, isNotEmpty);
+      for (final f in files) {
+        expect(f.statSync().mode & 0x1ff, 0x180, reason: f.path);
+      }
+    }
   });
 }

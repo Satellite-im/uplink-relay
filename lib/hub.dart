@@ -526,7 +526,7 @@ class Hub {
       final name = said['anchor'];
       final room = name is String && e.rooms.contains('ro:$name') ? _rooms['ro:$name'] : null;
       if (room != null) {
-        _takeGrants(room, said);
+        _takeGrants(room, said, e);
         _onlyAdmins('ro:$name', room);
       }
     } else if (said.containsKey('leave')) {
@@ -1247,6 +1247,12 @@ class Hub {
       _useDone(place);
       return;
     }
+    // Reactions are half of what a room keeps at the most: one more puts out the oldest reaction, never a post
+    // (audit of 2026-12-11, L10: anyone in a read-only room emptied it of its owner's posts with 5,000 reactions).
+    if (frame[0] == toRoomReaction && box.reactions >= roomKeepFrames ~/ 2) {
+      final oldest = box.frames.indexWhere((h) => h.first == toRoomReaction);
+      if (oldest >= 0) _keptOut(box, 1, oldest);
+    }
     final h = _Held(frame, at ?? _now(), place: place);
     h.seq = _mayStore ? _store?.addKept(name, hash, h.at, frame) ?? 0 : 0;
     // A copy for the room's circle's relays; never one this relay was itself passed ([keepCopy]).
@@ -1265,6 +1271,7 @@ class Hub {
       box.mem += h.length;
     }
     box.frames.add(h);
+    if (h.first == toRoomReaction) box.reactions++;
     box.bytes += h.length;
     _keptBytes += h.length;
     _keptN++;
@@ -1275,10 +1282,11 @@ class Hub {
     }
   }
 
-  /// The first [n] of what [box] keeps are gone: uncounted, and off the disk.
-  void _keptOut(_KeptBox box, int n) {
-    for (var i = 0; i < n; i++) {
+  /// The first [n] of what [box] keeps (or the [n] from [from] on) are gone: uncounted, and off the disk.
+  void _keptOut(_KeptBox box, int n, [int from = 0]) {
+    for (var i = from; i < from + n; i++) {
       final h = box.frames[i];
+      if (h.first == toRoomReaction) box.reactions--;
       box.bytes -= h.length;
       _keptBytes -= h.length;
       _keptN--;
@@ -1294,7 +1302,7 @@ class Hub {
       }
       _unstore(h);
     }
-    box.frames.removeRange(0, n);
+    box.frames.removeRange(from, from + n);
   }
 
   /// A room keeps nothing any more: it is forgotten.
@@ -1615,6 +1623,7 @@ class Hub {
     _passLog?.flushNow(standing: _passKnown.length, all: _allPass);
     moves.save();
     handles?.save();
+    pushes?.flush();
     invites?.save();
     words?.save();
     accounts?.save();
@@ -1701,7 +1710,14 @@ class Hub {
 
   /// Takes the admin list [ro] carries for [room]: a newer generation signed by the owner replaces what is kept; a
   /// circle from before generations (0) adds each grant that checks out. Anything that doesn't check out is passed over.
-  void _takeGrants(_Room room, Map ro) {
+  ///
+  /// **What checking costs** (audit of 2026-12-11, M9: a list of 200 made-up grants cost 200 signature checks, some
+  /// three quarters of a second of the relay's one thread, as often as any connection sent one). A signature found
+  /// good is remembered ([_grantOk]), so the same list said by each member of a circle, in each of its rooms, is
+  /// checked once; someone already let post is not checked again; and each connection, and each place, has an
+  /// allowance of checks not made before ([grantChecks], [grantChecksPlace]). A list there is no allowance for is
+  /// passed over whole, never taken in part, and taken when it is said again later.
+  void _takeGrants(_Room room, Map ro, _End by) {
     final owner = room.owner;
     if (owner == null) return;
     final gv = ro['gv'] is int ? ro['gv'] as int : 0;
@@ -1710,17 +1726,32 @@ class Hub {
       for (final e in raw.entries.take(maxGrants))
         if (_hex(e.key, 32) && _hex(e.value, 128)) e.key as String: e.value as String,
     };
+    bool known(String id) => _grantOk['$owner|$id'] == grants[id];
     bool granted(String id) {
+      if (known(id)) return true;
       try {
-        return P256.verify(_unhex(owner), grantMessage(owner, id), _unhex(grants[id]!));
+        if (!P256.verify(_unhex(owner), grantMessage(owner, id), _unhex(grants[id]!))) return false;
       } catch (_) {
         return false;
       }
+      _grantGood('$owner|$id', grants[id]!);
+      return true;
     }
 
     if (gv > 0) {
-      if (gv <= room.gv || !_hex(ro['gs'], 128)) return;
-      if (raw.length > maxGrants || !P256.verify(_unhex(owner), grantsMessage(owner, gv, grants), _unhex(ro['gs'] as String))) return;
+      if (gv <= room.gv || !_hex(ro['gs'], 128) || raw.length > maxGrants) return;
+      final message = grantsMessage(owner, gv, grants);
+      final listKey = '$owner|$gv|${ro['gs']}', digest = hexOf(sha256(message));
+      final listKnown = _grantOk[listKey] == digest;
+      if (!_mayCheck(by, (listKnown ? 0 : 1) + grants.keys.where((id) => !known(id)).length)) return;
+      if (!listKnown) {
+        try {
+          if (!P256.verify(_unhex(owner), message, _unhex(ro['gs'] as String))) return;
+        } catch (_) {
+          return;
+        }
+        _grantGood(listKey, digest);
+      }
       room.gv = gv;
       room.writers
         ..clear()
@@ -1728,9 +1759,49 @@ class Hub {
         ..addAll(grants.keys.where(granted));
     } else if (room.gv <= 0) {
       room.gv = 0;
-      room.writers.addAll(grants.keys.where(granted));
+      for (final id in grants.keys) {
+        if (room.writers.contains(id)) continue;
+        if (!known(id) && !_mayCheck(by, 1)) break;
+        if (granted(id)) room.writers.add(id);
+      }
     }
   }
+
+  /// Signatures of circle owners found good: `owner|id` to the grant's signature, `owner|generation|signature` to the
+  /// hash of the list it signs. The [grantsKnown] used last.
+  final LinkedHashMap<String, String> _grantOk = LinkedHashMap();
+  static const grantsKnown = 20000;
+
+  void _grantGood(String key, String value) {
+    _grantOk.remove(key);
+    _grantOk[key] = value;
+    while (_grantOk.length > grantsKnown) {
+      _grantOk.remove(_grantOk.keys.first);
+    }
+  }
+
+  /// The checks of signatures not seen before that one connection, and everyone at one place, may ask for: so many at
+  /// once, and so many more each second. A person in a hundred circles' rooms, the first into each after the relay
+  /// started, asks for a few hundred, once.
+  static const grantChecks = 400, grantChecksASecond = 5, grantChecksPlace = 2000, grantChecksPlaceASecond = 20;
+  final Map<String, _Allowance> _checksBy = {};
+
+  /// Whether [e] may have [n] more signatures checked now; they are counted where it may.
+  bool _mayCheck(_End e, int n) {
+    if (n == 0) return true;
+    final now = _now().millisecondsSinceEpoch;
+    final place = _placeKnown(e.place) ? (_checksBy[e.place] ??= _Allowance(grantChecksPlace.toDouble(), now)) : null;
+    if (_checksBy.length > 20000) _checksBy.removeWhere((_, a) => a.full(now, grantChecksPlaceASecond, grantChecksPlace));
+    if (!e.checks.has(n, now, grantChecksASecond, grantChecks) || (place != null && !place.has(n, now, grantChecksPlaceASecond, grantChecksPlace))) return false;
+    e.checks.have -= n;
+    place?.have -= n;
+    return true;
+  }
+
+  /// Whether [place] is one that limits for a place are kept for: known (not '' or ending `|`, as a guest's is said when
+  /// its relay doesn't know it), and not this machine itself (a proxy in front that names nobody: everyone would be one
+  /// place).
+  static bool _placeKnown(String place) => place.isNotEmpty && !place.endsWith('|') && place != '127.0.0.1' && place != '0:0:0::/48';
 
   void _say(String what) {
     // Never an address, never a whole name.
@@ -1767,7 +1838,7 @@ class Hub {
       // No compression: a message is held whole before its length is looked at, and a deflated one of a few hundred
       // kilobytes opens out to hundreds of megabytes (found in review, 2026-11-22). Sealed packets don't shrink anyway.
       // And a ceiling on a message's length in front of the parser, for one sent as it is (ws_door.dart).
-      final up = await upgradeGuarded(request, most: maxMessage, budget: wire);
+      final up = await upgradeGuarded(request, most: maxMessage, budget: wire, place: _placeKnown(from) ? from : '');
       if (up == null) return;
       ws = up;
     } catch (_) {
@@ -1787,12 +1858,20 @@ class Hub {
   /// relay's name in memory): the hello carries this relay's signature over it and the connection's number
   /// (`"relaySig"`, [Federation.signReached]), where it has a key.
   void attach(HubSocket socket, {String from = '', bool own = false, String? reachedAs}) {
-    if (_open >= maxConnections) {
+    // One place holds a quarter of the connections there may be, at the most (audit of 2026-12-11, M15: one address
+    // took them all, and everyone else was answered 503).
+    final placed = _placeKnown(from);
+    if (_open >= maxConnections || (placed && (_openBy[from] ?? 0) >= max(1, maxConnections ~/ 4))) {
       socket.close(4503, 'full');
       return;
     }
     _open++;
+    if (placed) _openBy[from] = (_openBy[from] ?? 0) + 1;
     var counted = true;
+    // Refused, or its hello waiting its turn: nothing more it says is read as a hello (M15: a connection already
+    // refused had the signature of every further hello it sent checked, twenty for one connection).
+    var refused = false;
+    Timer? turn;
     // The hub's number: made fresh for each connection, so a signature heard once signs nobody in again.
     final nonce = [for (var i = 0; i < 32; i++) _random.nextInt(256)];
     final number = hexOf(nonce);
@@ -1820,9 +1899,14 @@ class Hub {
     void leave() {
       waiting.cancel();
       _nonces.remove(number);
+      turn?.cancel();
       if (counted) {
         counted = false;
         _open--;
+        if (placed) {
+          final n = (_openBy[from] ?? 1) - 1;
+          n > 0 ? _openBy[from] = n : _openBy.remove(from);
+        }
       }
       link?.gone();
       link = null;
@@ -1847,11 +1931,13 @@ class Hub {
       _say('${e.id.substring(0, 6)} left');
     }
 
-    socket.incoming.listen((data) {
+    late final void Function(Object? data, {bool paced}) heard;
+    heard = (data, {paced = false}) {
       final other = link;
       if (other != null) return other.heard(data);
       final e = end;
       if (e == null) {
+        if (refused || (turn != null && !paced)) return;
         // The first thing said: who this is, and the hub's number signed with their key.
         Map? hello;
         try {
@@ -1872,16 +1958,32 @@ class Hub {
           sig = base64Decode(hello?['sig'] as String);
         } catch (_) {}
         final id = hello?['id'];
-        void bad([String why = 'bad hello']) {
+        void bad([String why = 'bad hello', bool counts = true]) {
+          refused = true;
+          if (counts) _helloFailed(from);
           _tell(socket, {'ok': false, 'err': why});
           socket.close(4400, 'bad hello');
         }
 
         if (key == null || sig == null || !_hex(id, 32) || nameOf(key) != id) return bad();
+        // A place that has sent many hellos that did not check out has its next ones checked one at a time, a little
+        // apart ([_helloTurn]); each waits its turn, and one that would wait too long is refused.
+        if (!paced) {
+          final wait = _helloTurn(from);
+          if (wait == null) return bad('busy', false);
+          if (wait > Duration.zero) {
+            turn = Timer(wait, () {
+              if (socket.isOpen) heard(data, paced: true);
+            });
+            return;
+          }
+        }
+        turn = null;
         // An identity that moved: refused with the move, so an honest device of the person that was away learns of it,
         // and a copied one is shut out (docs/COMPROMISE_RECOVERY.md in the app, section 4). Before the signature: the
         // move is said to anyone who asks after the old id anyway.
         if (moves.retired('$id')) {
+          refused = true;
           _tell(socket, {'ok': false, 'err': 'moved', 'move': moves.statementOf('$id')});
           socket.close(closedMoved, 'moved');
           return;
@@ -1893,6 +1995,7 @@ class Hub {
         if (_pass != null && !own) {
           final passKey = _passKey!;
           void noPass(String kind, [int? waitMs]) {
+            refused = true;
             _tell(socket, {'ok': false, 'err': kind == 'busy' ? 'Too many wrong pass phrases lately. Try again in a while.' : kind == 'wrong' ? 'That pass phrase isn\'t this relay\'s.' : 'This relay asks for a pass phrase.', 'pass': kind, if (waitMs != null) 'wait': (waitMs + 999) ~/ 1000});
             socket.close(4401, 'pass');
           }
@@ -1929,12 +2032,13 @@ class Hub {
           // after a refusal, and checking costs milliseconds. Refused again within the hour, it is answered late, the
           // connection open meanwhile, so it comes back a few times an hour instead of a hundred.
           if (names.isNotEmpty && signsV2(id)) {
-            if (!_holdRefusal(id)) return bad(refusedOld);
+            if (!_holdRefusal(id)) return bad(refusedOld, false);
             waiting.cancel();
+            refused = true;
             late final Timer later;
             later = Timer(oldAppHold, () {
               _refusalsHeld.remove(later);
-              bad(refusedOld);
+              bad(refusedOld, false);
             });
             _refusalsHeld.add(later);
             return;
@@ -2051,7 +2155,57 @@ class Hub {
         // On the rooms' relay where this relay has one linked, else here.
         if (!_roomsAway(e, data as String)) _roomSaid(e, said);
       }
-    }, onDone: leave, onError: (_) => leave(), cancelOnError: true);
+    };
+    socket.incoming.listen((data) => heard(data), onDone: leave, onError: (_) => leave(), cancelOnError: true);
+  }
+
+  /// How many hellos from [place] did not check out lately, for a test.
+  int helloFails(String place) => _helloFails[place]?.fails ?? 0;
+
+  /// How many connections each place has open.
+  final Map<String, int> _openBy = {};
+
+  /// Hellos that did not check out, by place: how many lately (one forgotten every [helloFailEvery]), and when the
+  /// next hello from there may be checked. Past [helloFailsFree] of them a place's hellos are checked one each
+  /// [helloApart], waiting their turn for up to [helloWaitMost]; one that would wait longer is refused (`busy`).
+  /// A signature check costs some four thousandths of a second of the relay's one thread: unpaced, a few hundred
+  /// made-up hellos a second from anywhere took all of it. People at the same place as whoever sends them wait a few
+  /// seconds to sign in while it lasts; nobody else waits at all.
+  final Map<String, ({int fails, int at, int next})> _helloFails = {};
+  static const helloFailsFree = 30;
+  static const helloFailEvery = Duration(seconds: 2), helloApart = Duration(milliseconds: 50), helloWaitMost = Duration(seconds: 8);
+
+  ({int fails, int at, int next})? _helloState(String place, int now) {
+    final was = _helloFails[place];
+    if (was == null) return null;
+    final gone = (now - was.at) ~/ helloFailEvery.inMilliseconds;
+    final fails = was.fails - gone;
+    if (fails <= 0) {
+      _helloFails.remove(place);
+      return null;
+    }
+    return _helloFails[place] = (fails: fails, at: was.at + gone * helloFailEvery.inMilliseconds, next: was.next);
+  }
+
+  void _helloFailed(String place) {
+    if (!_placeKnown(place)) return;
+    final now = _now().millisecondsSinceEpoch;
+    final was = _helloState(place, now);
+    _helloFails[place] = (fails: min((was?.fails ?? 0) + 1, 4 * helloFailsFree), at: was?.at ?? now, next: was?.next ?? 0);
+    if (_helloFails.length > 20000) _helloFails.remove(_helloFails.keys.first);
+  }
+
+  /// How long the next hello from [place] waits before it is checked: no time for most; null where it would wait
+  /// longer than [helloWaitMost].
+  Duration? _helloTurn(String place) {
+    if (!_placeKnown(place)) return Duration.zero;
+    final now = _now().millisecondsSinceEpoch;
+    final was = _helloState(place, now);
+    if (was == null || was.fails < helloFailsFree) return Duration.zero;
+    final at = max(now, was.next);
+    if (at - now > helloWaitMost.inMilliseconds) return null;
+    _helloFails[place] = (fails: was.fails, at: was.at, next: at + helloApart.inMilliseconds);
+    return Duration(milliseconds: at - now);
   }
 
   /// Devices sending under a name whose Uplink account doesn't list them, by `name|device` (A3 stage 1 of the app's
@@ -2132,7 +2286,10 @@ class Hub {
         for (final t in there) {
           t.ws.add(_forDevice(t, frame, own));
         }
-        _tell(from.ws, {'ack': seq, 'here': true});
+        // Someone invisible is said to be away, as to anyone watching them (audit of 2026-12-11, L11: a packet sent to
+        // them was answered `here`, so anyone could tell). It is handed to them all the same; the app that sent it
+        // takes it as kept for them, which is enough for it.
+        _tell(from.ws, {'ack': seq, 'here': _mode[to] != 'invisible' || to == from.id});
         return;
       }
       // Nobody of that name is here. Where their home record names another relay it is passed to that relay, and the
@@ -2361,7 +2518,8 @@ class Hub {
       for (final t in there) {
         t.ws.add(frame);
       }
-      return true;
+      // (Invisible: said as kept, as to a sender here.)
+      return _mode[to] != 'invisible';
     }
     return _hold(to, frame) ? false : null;
   }
@@ -2426,30 +2584,50 @@ class Hub {
     }
     final hash = hexOf(sha256(utf8.encode(token as String)));
     var room = _rooms[at];
+    // One connection is in [maxRoomsEach] rooms at the most (audit of 2026-12-11, M12: one took every room there
+    // was, and nobody else could open one).
+    if (!e.rooms.contains(at) && e.rooms.length >= maxRoomsEach) {
+      _tell(e.ws, {'room': name, 'ok': false, 'err': 'full'});
+      return;
+    }
     if (room == null) {
-      if (_rooms.length >= maxRooms) {
+      // An empty room is still the room its token made it, while it keeps something or was in use lately (audit of
+      // 2026-12-11, L9: whoever knew only its name took it while it was empty; its members were then refused, and
+      // what it kept was dropped).
+      final was = _kept[at]?.hash ?? _roomWas(at);
+      if (was != null && was != hash) {
+        _tell(e.ws, {'room': name, 'ok': false, 'err': 'refused'});
+        return;
+      }
+      // And one place opens half of the rooms there may be, at the most.
+      final by = _placeKnown(e.place) ? e.place : '';
+      if (_rooms.length >= maxRooms || (by.isNotEmpty && (_roomsBy[by] ?? 0) >= maxRooms ~/ 2)) {
         _tell(e.ws, {'room': name, 'ok': false, 'err': 'full'});
         return;
       }
-      room = _rooms[at] = _Room(hash, owner: owner, only: only);
+      room = _rooms[at] = _Room(hash, owner: owner, only: only)..by = by;
+      if (by.isNotEmpty) _roomsBy[by] = (_roomsBy[by] ?? 0) + 1;
     }
     if (room.hash != hash || room.only != only || (room.members.length >= (e.greetsOne ? roomMost : maxRoom) && !room.members.containsKey(e.id))) {
       _tell(e.ws, {'room': name, 'ok': false, 'err': room.hash != hash || room.only != only ? 'refused' : 'full'});
-      if (room.members.isEmpty) _rooms.remove(at);
+      if (room.members.isEmpty) _roomGone(at);
       return;
     }
     // An admins-only room: the owner and the admins the owner signed, by the list this join carries where it is newer
     // than the room's, and no one else.
     if (only) {
-      _takeGrants(room, ro);
+      _takeGrants(room, ro, e);
       if (!room.writers.contains(e.id)) {
         _tell(e.ws, {'room': name, 'ok': false, 'err': 'admins only'});
-        if (room.members.isEmpty) _rooms.remove(at);
+        if (room.members.isEmpty) _roomGone(at);
         return;
       }
       _onlyAdmins(at, room);
       // Emptied by that (only those taken away were in it): still the room this one comes into.
-      _rooms[at] = room;
+      if (!identical(_rooms[at], room)) {
+        _rooms[at] = room;
+        if (room.by.isNotEmpty) _roomsBy[room.by] = (_roomsBy[room.by] ?? 0) + 1;
+      }
     }
     final others = room.members.keys.where((id) => id != e.id).toList();
     // Every device of a member is in the room, each handed what is sent there (Matt, 2026-11-18: his phone stopped
@@ -2458,8 +2636,9 @@ class Hub {
     final devices = room.members.putIfAbsent(e.id, () => <_End>[]);
     final first = devices.isEmpty;
     if (!devices.any((d) => identical(d, e))) devices.add(e);
+    room.used = true;
     e.rooms.add(at);
-    if (ro != null) _takeGrants(room, ro);
+    if (ro != null) _takeGrants(room, ro, e);
     circles?.joined(e.id, at, claim: circle, inRooms: e.rooms);
     // The hub's time as it joins (`at`): the device asks from it next time (`after`), so it is handed only what came
     // while it was away.
@@ -2488,6 +2667,44 @@ class Hub {
     _say('${e.id.substring(0, 6)} joined ${only ? 'admins-only ' : owner == null ? '' : 'read-only '}room ${name.substring(0, 6)} (${room.members.length} in it)');
   }
 
+  /// The most rooms one connection is in: far past anyone's (hundreds of circles and spaces, several rooms each).
+  static const maxRoomsEach = 2000;
+
+  /// How many rooms each place opened that are still open ([_Room.by]).
+  final Map<String, int> _roomsBy = {};
+
+  /// The hash of the token of each room that emptied lately and keeps nothing, and when (ms): the [roomsWasMost] that
+  /// emptied last, for [roomWasFor]. A room that keeps something is known by what it keeps ([_kept]).
+  final LinkedHashMap<String, ({String hash, int at})> _roomsWas = LinkedHashMap();
+  static const roomsWasMost = 20000;
+  static const roomWasFor = Duration(days: 1);
+
+  String? _roomWas(String key) {
+    final was = _roomsWas[key];
+    if (was == null) return null;
+    if (_now().millisecondsSinceEpoch - was.at <= roomWasFor.inMilliseconds) return was.hash;
+    _roomsWas.remove(key);
+    return null;
+  }
+
+  /// The room kept under [key] is empty: gone, counted no more for the place that opened it, its token's hash
+  /// remembered a while ([_roomsWas]).
+  void _roomGone(String key) {
+    final room = _rooms.remove(key);
+    if (room == null) return;
+    if (room.by.isNotEmpty) {
+      final n = (_roomsBy[room.by] ?? 1) - 1;
+      n > 0 ? _roomsBy[room.by] = n : _roomsBy.remove(room.by);
+    }
+    if (room.used) {
+      _roomsWas.remove(key);
+      _roomsWas[key] = (hash: room.hash, at: _now().millisecondsSinceEpoch);
+      while (_roomsWas.length > roomsWasMost) {
+        _roomsWas.remove(_roomsWas.keys.first);
+      }
+    }
+  }
+
   /// [e] out of the room kept under [key] (a read-only room's is `ro:` and its name).
   void _leave(_End e, String key) {
     final name = _nameOf(key);
@@ -2500,7 +2717,7 @@ class Hub {
     if (devices.isNotEmpty) return;
     room.members.remove(e.id);
     if (room.members.isEmpty) {
-      _rooms.remove(key);
+      _roomGone(key);
     } else {
       for (final m in room.members.values.expand((d) => d).toList()) {
         _tell(m.ws, {'room': name, 'went': e.id});
@@ -2751,6 +2968,9 @@ class _End {
   /// Says something to this connection, as JSON.
   final void Function(Map<String, Object?>) tell;
   final Set<String> rooms = {};
+
+  /// Its allowance of signature checks ([Hub._mayCheck]).
+  final _Allowance checks = _Allowance(Hub.grantChecks.toDouble(), 0);
   final Set<String> watches = {};
   final Set<String> looks = {};
 
@@ -2875,6 +3095,25 @@ class _Mail extends _Held {
   final int from;
 }
 
+/// So many of something at once, and so many more each second ([Hub._mayCheck]).
+class _Allowance {
+  _Allowance(this.have, this.at);
+  double have;
+  int at;
+
+  void _fill(int now, int aSecond, int most) {
+    if (now > at) have = min(most.toDouble(), have + (now - at) * aSecond / 1000);
+    at = now;
+  }
+
+  bool has(int n, int now, int aSecond, int most) {
+    _fill(now, aSecond, most);
+    return have >= n;
+  }
+
+  bool full(int now, int aSecond, int most) => has(most, now, aSecond, most);
+}
+
 /// What a room keeps: the hash of its token, its packets oldest first, how many bytes they come to and how many of
 /// those are in memory alone, and the place whoever began it came from.
 class _KeptBox {
@@ -2883,6 +3122,9 @@ class _KeptBox {
   final int by;
   final List<_Held> frames = [];
   int bytes = 0, mem = 0;
+
+  /// How many of them are reactions ([Hub.toRoomReaction]).
+  int reactions = 0;
 }
 
 /// What one place has put here that still stands: kept by rooms and held for people away.
@@ -2899,6 +3141,10 @@ class _Room {
 
   /// SHA-256 of the room's token, in hex.
   final String hash;
+
+  /// The place that opened it ([Hub._roomsBy]; '' where not known), and whether anyone has come into it.
+  String by = '';
+  bool used = false;
 
   /// A read-only room's circle owner (their public key, 33 bytes in hex) and name; null for an ordinary room.
   final String? owner;
