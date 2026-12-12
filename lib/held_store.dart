@@ -4,6 +4,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'kept_log.dart' show ownerOnly;
+
 /// What the hub keeps for people who are away, on disk, so a restart doesn't lose it (GMFB-24: "Waiting packets survive
 /// a hub restart (store them on disk, still sealed)"). Only where its keeper switched it on (hub.dart, `keepHeld`;
 /// `GHOST_HUB_KEEP_HELD=1`): off, nothing here is made or read and the hub holds everything in memory, as before.
@@ -446,7 +448,10 @@ class HeldStore {
         if (p.seg != _rafSeg) {
           out();
           _raf?.closeSync();
-          _raf = _segFile(p.seg).openSync(mode: FileMode.append);
+          // (A new segment is its owner's alone to read: audit of 2026-12-11, L23.)
+          final seg = _segFile(p.seg);
+          if (!seg.existsSync()) ownerOnly(seg);
+          _raf = seg.openSync(mode: FileMode.append);
           _rafSeg = p.seg;
         }
         run.add(p.bytes);
@@ -544,7 +549,7 @@ class HeldStore {
     if (since != null && !_broken) {
       try {
         final tmp = File('${_cleanFile.path}.tmp');
-        tmp.writeAsStringSync(jsonEncode({'since': since}), flush: true);
+        ownerOnly(tmp).writeAsStringSync(jsonEncode({'since': since}), flush: true);
         tmp.renameSync(_cleanFile.path);
       } catch (_) {}
     }

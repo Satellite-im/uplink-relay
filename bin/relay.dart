@@ -17,6 +17,7 @@ import 'package:ghost_relay/shares.dart';
 import 'package:ghost_relay/handles.dart';
 import 'package:ghost_relay/pushes.dart';
 import 'package:ghost_relay/hub.dart';
+import 'package:ghost_relay/kept_log.dart' show ownerOnly;
 import 'package:ghost_relay/invites.dart';
 import 'package:ghost_relay/invite_rewards.dart';
 import 'package:ghost_relay/invite_words.dart';
@@ -85,7 +86,7 @@ Future<void> _main(List<String> args) async {
       stderr.writeln('relay: ${file.path} is there already; --force writes it over');
       exit(1);
     }
-    file.writeAsStringSync(standardSettings(publicHub: publicHub, port: int.tryParse(option('port', '8787')) ?? 8787));
+    ownerOnly(file).writeAsStringSync(standardSettings(publicHub: publicHub, port: int.tryParse(option('port', '8787')) ?? 8787));
     stdout.writeln('Wrote ${file.path}: linked with Uplink\'s relays${publicHub == null ? '. Set GHOST_PUBLIC_HUB in it to your relay\'s address, so people can add it in Uplink.' : ' at $publicHub.'}\nStart the relay in this folder to use it.');
     return;
   }
@@ -93,7 +94,7 @@ Future<void> _main(List<String> args) async {
   // Only for a start with no arguments at all, as a downloaded program is run: a service set up by hand (`--host`,
   // `--port`, `--data`) or a test is never handed a file it didn't ask for.
   if (args.isEmpty && !file.existsSync() && !environmentSaysAnything(Platform.environment)) {
-    file.writeAsStringSync(standardSettings());
+    ownerOnly(file).writeAsStringSync(standardSettings());
     stdout.writeln('relay: first start, so ${file.path} was written with Uplink\'s standard settings (linked with Uplink\'s relays). Set GHOST_PUBLIC_HUB in it to your relay\'s address.');
   }
   final env = mergedSettings(file.existsSync() ? parseSettings(file.readAsStringSync()) : const {}, Platform.environment);
