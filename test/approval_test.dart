@@ -211,14 +211,77 @@ void main() {
     expect((await ask(old.id, {'dir': 'acct-get', 'name': 'maya', 'auth': right}))['blob'], pwBlob('PW'));
   });
 
-  test('no device left on the account and no number: the password signs nobody in, and the words still do', () async {
+  test('no device left on the account and no number: the password waits three days, then signs in; the words sign in at once', () async {
     final maya = await account('maya', listed: false);
+    final fresh = Who(), other = Who();
+    // A wrong password is wrong, and starts nothing.
+    expect(await ask(fresh.id, {'dir': 'acct-get', 'name': 'maya', 'auth': wrong, 'wait': true}), containsPair('err', 'That password isn\'t right.'));
+    final due = clock.add(Accounts.laterFor);
+    final got = await ask(fresh.id, {'dir': 'acct-get', 'name': 'maya', 'auth': right, 'wait': true, 'ask': {'n': 'Pixel 9', 'p': 'android'}});
+    expect(got, {'dir': 'acct-get', 'name': 'maya', 'wait': true, 'req': hasLength(32), 'until': due.millisecondsSinceEpoch});
+    // The words (a signature by the account key) need no approval and no wait.
+    final seed = await ask(fresh.id, maya.signed('acct-seed', 'seed', fresh.id, const {}));
+    expect([seed['blob'], seed['pw']], ['SEED-BLOB', pwBlob('PW')]);
+    // Asked again a day later: the same wait, not a new one. Kept across a restart.
+    clock = clock.add(const Duration(days: 1));
+    accounts.save();
+    accounts = Accounts(dataDir: dir, handles: handles, approval: true, now: () => clock, random: Random(5))..load();
+    expect(await ask(fresh.id, {'dir': 'acct-get', 'name': 'maya', 'auth': right, 'wait': true}), containsPair('until', due.millisecondsSinceEpoch));
+    // An app that cannot wait is told when, in words.
+    expect(await ask(other.id, {'dir': 'acct-get', 'name': 'maya', 'auth': right}), containsPair('err', Accounts.laterWords(clock.add(Accounts.laterFor))));
+    // The three days over: the one that asked is handed the blob, once; the one that asked a day later is not yet.
+    clock = due.add(const Duration(minutes: 1));
+    expect(await ask(other.id, {'dir': 'acct-get', 'name': 'maya', 'auth': right, 'wait': true}), allOf(contains('until'), isNot(contains('blob'))));
+    expect(await ask(fresh.id, {'dir': 'acct-get', 'name': 'maya', 'auth': wrong, 'wait': true}), containsPair('err', 'That password isn\'t right.'));
+    expect((await ask(fresh.id, {'dir': 'acct-get', 'name': 'maya', 'auth': right, 'wait': true}))['blob'], pwBlob('PW'));
+    expect(await ask(fresh.id, {'dir': 'acct-get', 'name': 'maya', 'auth': right, 'wait': true}), allOf(contains('until'), isNot(contains('blob'))));
+  });
+
+  test('the wait with no device left: a connection under the account\'s identity is told, as it connects too, and its refusal ends it', () async {
+    final maya = await account('maya', listed: false);
+    final here = deviceOf(maya);
     final fresh = Who();
-    expect(await ask(fresh.id, {'dir': 'acct-get', 'name': 'maya', 'auth': right, 'wait': true}), containsPair('err', Accounts.noDeviceWords));
-    // The words (a signature by the account key) need no approval.
-    final got = await ask(fresh.id, maya.signed('acct-seed', 'seed', fresh.id, const {}));
-    expect(got['blob'], 'SEED-BLOB');
-    expect(got['pw'], pwBlob('PW'));
+    heard[fresh.id] = [];
+    accounts.came(fresh.id, tellOf(fresh.id));
+    final got = await ask(fresh.id, {'dir': 'acct-get', 'name': 'maya', 'auth': right, 'wait': true, 'ask': {'n': 'Pixel 9', 'p': 'android'}});
+    final said = {'dir': 'acct-ask', 'a': maya.address.toLowerCase(), 'req': got['req'], 'by': fresh.id, 'n': 'Pixel 9', 'p': 'android', 'at': clock.millisecondsSinceEpoch, 'until': got['until']};
+    expect(here.single, said);
+    clock = clock.add(const Duration(days: 2));
+    expect(deviceOf(maya).single, said);
+    // Signed for another asker, it ends nothing.
+    expect(await ask(maya.id, answer(maya, got['req'] as String, Who().id, false, at: clock)), containsPair('dir', 'err'));
+    expect(await ask(maya.id, answer(maya, got['req'] as String, fresh.id, false, at: clock)), containsPair('ok', false));
+    expect(heard[fresh.id], contains(equals({'dir': 'acct-go', 'req': got['req'], 'ok': false})));
+    expect(await ask(fresh.id, {'dir': 'acct-get', 'name': 'maya', 'auth': right, 'wait': true}), containsPair('err', Accounts.refusedWords));
+    // After its three days would have been over: nothing was left to let in, and asking starts a new wait.
+    clock = clock.add(const Duration(days: 2));
+    expect(await ask(fresh.id, {'dir': 'acct-get', 'name': 'maya', 'auth': right, 'wait': true}), allOf(containsPair('until', clock.add(Accounts.laterFor).millisecondsSinceEpoch), isNot(contains('blob'))));
+    expect(deviceOf(maya), hasLength(1));
+  });
+
+  test('the wait with no device left: approved by a connection of the account it is let in at once; never taken up, it lapses', () async {
+    final maya = await account('maya', listed: false);
+    final fresh = Who(), slow = Who();
+    final got = await ask(fresh.id, {'dir': 'acct-get', 'name': 'maya', 'auth': right, 'wait': true});
+    final other = await ask(slow.id, {'dir': 'acct-get', 'name': 'maya', 'auth': right, 'wait': true});
+    expect(await ask(maya.id, answer(maya, got['req'] as String, fresh.id, true, at: clock)), containsPair('ok', true));
+    expect((await ask(fresh.id, {'dir': 'acct-get', 'name': 'maya', 'auth': right, 'wait': true}))['blob'], pwBlob('PW'));
+    // Open for a week after its three days; after that the wait starts again.
+    clock = clock.add(Accounts.laterFor + Accounts.laterOpen + const Duration(hours: 1));
+    final again = await ask(slow.id, {'dir': 'acct-get', 'name': 'maya', 'auth': right, 'wait': true});
+    expect(again, allOf(isNot(contains('blob')), containsPair('until', clock.add(Accounts.laterFor).millisecondsSinceEpoch)));
+    expect(again['req'], isNot(other['req']));
+  });
+
+  test('a verified number and no device left: the code, as ever, and never the wait', () async {
+    final maya = await account('maya', number: '+1 415 555 0100', listed: false);
+    final fresh = Who();
+    for (final auth in [right, wrong]) {
+      expect(await ask(fresh.id, {'dir': 'acct-get', 'name': 'maya', 'auth': auth, 'wait': true}), {'dir': 'acct-get', 'name': 'maya', 'phone': true});
+    }
+    clock = clock.add(const Duration(days: 4));
+    expect(await ask(fresh.id, {'dir': 'acct-get', 'name': 'maya', 'auth': right, 'wait': true}), {'dir': 'acct-get', 'name': 'maya', 'phone': true});
+    expect(maya.id, isNotEmpty);
   });
 
   test('a verified number: an app from before, and a code, are answered exactly as before, and no device is asked', () async {

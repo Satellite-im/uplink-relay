@@ -332,8 +332,16 @@ class Accounts {
   /// words as they are, and its next try after the approval is handed the blob.
   static const approveWords = 'Approve this sign-in on a device already signed in to your account, then tap Sign in here again. Or sign in with your recovery words.';
 
-  /// No number and no device left to approve: the words are the way in.
-  static const noDeviceWords = 'No device is signed in to this account to approve a new one. Sign in with your recovery words.';
+  /// No device left on the account to approve a new one (and no code checked): the password alone signs in only
+  /// after [laterFor], in which any connection under the account's identity is told and can refuse; from then it is
+  /// let in for [laterOpen], and after that the wait starts again (Matt, 2026-12-11: "Allow after a wait"). Kept with
+  /// the account (`late`), so a restart loses none; the same few at once as [asksAtOnce].
+  static const laterFor = Duration(days: 3);
+  static const laterOpen = Duration(days: 7);
+
+  /// What an app that cannot wait is told where nobody is left to approve: the words now, or the password after [due].
+  static String laterWords(DateTime due) =>
+      'No device is signed in to this account to approve a new one. Sign in with your recovery words, or try again here after ${due.toUtc().toIso8601String().substring(0, 16).replaceFirst('T', ' ')} UTC: your password signs in then, unless one of your devices refuses first.';
   static const refusedWords = 'That sign-in was refused on one of your devices. Sign in with your recovery words, or try again in an hour.';
 
   /// The sign-ins waiting, by their request's name (`req`, 16 random bytes as hex).
@@ -356,6 +364,10 @@ class Accounts {
     final now = _now();
     for (final ask in _asks.values) {
       if (ask.a == address && now.difference(ask.at) <= askFor) tell(ask.said);
+    }
+    // And of each waiting out its days with nobody left to approve it, not yet let in.
+    for (final x in (_accounts[address]?['late'] as List? ?? const [])) {
+      if (x is Map && x['ok'] != true && now.isBefore(DateTime.fromMillisecondsSinceEpoch(x['at'] as int).add(laterFor))) tell(_lateSaid(address, x.cast<String, Object?>()));
     }
   }
 
@@ -394,17 +406,58 @@ class Accounts {
   /// The password was right and nothing yet lets [id] have the blob of the account at [address]: its devices are told
   /// (once for a request) and the asker hears to wait, or, where it cannot wait, [approveWords]. [quiet]: an account
   /// with a number asked without a code, where nothing the asker hears may tell a right password from a wrong one.
-  void _wait(String id, String address, Map<String, Object?> account, Map said, void Function(Map<String, Object?>) tell, void Function(String) err, DateTime now, {required bool quiet}) {
+  ///
+  /// True where the blob is to be handed over now after all: a wait with nobody left to approve that is over.
+  bool _wait(String id, String address, Map<String, Object?> account, Map said, void Function(Map<String, Object?>) tell, void Function(String) err, DateTime now, {required bool quiet}) {
+    bool no(String why) {
+      err(why);
+      return false;
+    }
+
     final key = '$id|$address';
     final refused = _refused[key];
-    if (refused != null && now.difference(refused) <= refusedFor) return err(refusedWords);
+    if (refused != null && now.difference(refused) <= refusedFor) return no(refusedWords);
     final devices = account['devices'];
-    if (devices is! List || devices.isEmpty) return err(noDeviceWords);
+    final owner = account['id'] as String;
+    // Asked before with nobody left to approve ([laterFor]): let in once its wait is over, whatever is listed now.
+    final late = [for (final x in (account['late'] as List? ?? const [])) (x as Map).cast<String, Object?>()];
+    final mine = late.where((x) => x['by'] == id).firstOrNull;
+    if (mine != null && !quiet) {
+      final due = mine['ok'] == true ? now : DateTime.fromMillisecondsSinceEpoch(mine['at'] as int).add(laterFor);
+      if (!now.isBefore(due) && now.isBefore(due.add(laterOpen))) {
+        late.remove(mine);
+        _setLate(account, late);
+        _say('${address.substring(0, 8)} let in by its password after the wait');
+        return true;
+      }
+      if (now.isBefore(due)) {
+        if (said['wait'] != true) return no(laterWords(due));
+        tell({'dir': 'acct-get', 'name': said['name'], 'wait': true, 'req': mine['req'], 'until': due.millisecondsSinceEpoch});
+        return false;
+      }
+      // Never taken up while it was open: it starts again below.
+      late.remove(mine);
+      _setLate(account, late);
+    }
+    if (devices is! List || devices.isEmpty) {
+      late.removeWhere((x) => !now.isBefore(DateTime.fromMillisecondsSinceEpoch(x['at'] as int).add(laterFor + laterOpen)));
+      if (late.length >= asksAtOnce) return no('Too many sign-ins are waiting on this account. Try again in a few days, or sign in with your recovery words.');
+      final about = said['ask'];
+      final entry = <String, Object?>{'req': _newReq(), 'by': id, 'n': about is Map ? _short(about['n'], 60) : '', 'p': about is Map ? _short(about['p'], 20) : '', 'at': now.millisecondsSinceEpoch};
+      late.add(entry);
+      _setLate(account, late);
+      _say('${address.substring(0, 8)} a sign-in waits ${laterFor.inDays} days, nobody being left to approve it');
+      // Whoever is connected under the account's identity all the same (a device not on its list) is told.
+      _tellAll(owner, _lateSaid(address, entry));
+      final due = now.add(laterFor);
+      if (said['wait'] != true) return no(laterWords(due));
+      tell({'dir': 'acct-get', 'name': said['name'], 'wait': true, 'req': entry['req'], 'until': due.millisecondsSinceEpoch});
+      return false;
+    }
     _asks.removeWhere((_, x) => now.difference(x.at) > askFor);
     var ask = _asks.values.where((x) => x.a == address && x.by == id).firstOrNull;
-    final owner = account['id'] as String;
     if (ask == null) {
-      if (_asks.values.where((x) => x.a == address).length >= asksAtOnce) return err('Too many sign-ins are waiting on this account. Try again in a few minutes.');
+      if (_asks.values.where((x) => x.a == address).length >= asksAtOnce) return no('Too many sign-ins are waiting on this account. Try again in a few minutes.');
       final about = said['ask'];
       final req = _newReq();
       ask = _asks[req] = _Ask(req, address, id, about is Map ? _short(about['n'], 60) : '', about is Map ? _short(about['p'], 20) : '', now, tell);
@@ -413,9 +466,24 @@ class Accounts {
     } else {
       ask.tell = tell;
     }
-    if (said['wait'] != true) return err(approveWords);
+    if (said['wait'] != true) return no(approveWords);
     tell({'dir': 'acct-get', 'name': said['name'], 'wait': true, 'req': ask.req, if (!quiet) 'online': _tells[owner]?.length ?? 0});
+    return false;
   }
+
+  /// The sign-ins waiting out [laterFor] on [account], put in place of what it kept.
+  void _setLate(Map<String, Object?> account, List<Map<String, Object?>> late) {
+    if (late.isEmpty) {
+      account.remove('late');
+    } else {
+      account['late'] = late;
+    }
+    _changed();
+  }
+
+  /// One of them as the account's connections are told of it: as any sign-in waiting, with when it is let in (`until`).
+  static Map<String, Object?> _lateSaid(String address, Map<String, Object?> x) =>
+      {'dir': 'acct-ask', 'a': address, 'req': x['req'], 'by': x['by'], 'n': x['n'], 'p': x['p'], 'at': x['at'], 'until': (x['at'] as int) + laterFor.inMilliseconds};
 
   /// The SHA-256 of each signed body taken in the last [skew] twice over, and when: each is taken once, so one seen
   /// on the way (or said twice) cannot be said again inside its ten minutes.
@@ -716,6 +784,8 @@ class Accounts {
             // that once a day, and a removed device asking after it was handed nothing to check, so it stayed the account
             // (third review, M1).
             if (had?['gone'] != null) 'gone': had!['gone'],
+            // And the sign-ins waiting out their days ([laterFor]): a backup brought up to date ends none of them.
+            if (had?['late'] != null) 'late': had!['late'],
           };
           final grows = _sizeOf(record) - (had == null ? 0 : _sizeOf(had));
           if ((had == null && _accounts.length >= maxAccounts) || _bytes + grows > maxBytes) return err('No more accounts can be made on this server just now.');
@@ -788,7 +858,10 @@ class Accounts {
           if (phone != null && !approved && (passed == null || now.difference(passed) > passedFor)) {
             final number = said['number'] is String ? Handles.tidyNumber(said['number'] as String) : '';
             if (said['code'] == null) {
-              if (!approval || said['wait'] != true) return tell({'dir': 'acct-get', 'name': name, 'phone': true});
+              // Nobody to ask on an account with a number: the code, as ever. The wait that lets a password in where
+              // nobody is left to approve ([laterFor]) is never a way round a verified number.
+              final listed = account.$2['devices'];
+              if (!approval || said['wait'] != true || listed is! List || listed.isEmpty) return tell({'dir': 'acct-get', 'name': name, 'phone': true});
               waits = quiet = true;
             } else {
               final wrong = _wrongNumber(id, account.$1, phone, number, now, place);
@@ -819,7 +892,7 @@ class Accounts {
           // would show which ones were wrong, by the wait that grows.
           if (!quiet) _wasRight('p', account.$1, place);
           // The password is right, and that is not enough: the account's devices are asked.
-          if (waits) return _wait(id, account.$1, account.$2, said, tell, err, now, quiet: quiet);
+          if (waits && !_wait(id, account.$1, account.$2, said, tell, err, now, quiet: quiet)) return;
           _passed.remove(passedKey);
           _approved.remove(passedKey);
           _say('${account.$1.substring(0, 8)} handed out by username');
@@ -842,6 +915,23 @@ class Accounts {
             key = base64Decode(a['key'] as String);
           } catch (_) {}
           if (sig == null || key == null || !P256.verify(key, utf8.encode(approveText(address, req, by, ok, at.toInt())), sig)) return err('That is not signed by the account\'s identity.');
+          // One waiting out its days with nobody left to approve it ([laterFor]): refused, it is gone; approved, it
+          // is let in at its next asking.
+          final late = [for (final x in (a['late'] as List? ?? const [])) (x as Map).cast<String, Object?>()];
+          final later = late.where((x) => x['req'] == req && x['by'] == by).firstOrNull;
+          if (later != null) {
+            if (ok) {
+              later['ok'] = true;
+            } else {
+              late.remove(later);
+              _refused['$by|$address'] = now;
+            }
+            _setLate(a, late);
+            _say('${address.substring(0, 8)} a waiting sign-in ${ok ? 'approved' : 'refused'} by a device');
+            _tellAll(by, {'dir': 'acct-go', 'req': req, 'ok': ok});
+            _tellAll(id, {'dir': 'acct-ask', 'a': address, 'req': req, 'done': ok ? 'approved' : 'refused'});
+            return tell({'dir': 'acct-answer', 'a': address, 'req': req, 'ok': ok});
+          }
           final ask = _asks[req];
           if (ask == null || ask.a != address || ask.by != by || now.difference(ask.at) > askFor) return err('That sign-in is no longer waiting.');
           _asks.remove(req);
