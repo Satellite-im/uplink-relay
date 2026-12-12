@@ -542,7 +542,7 @@ class Moves {
     for (final (f, far) in [(_file, false), (_farFile, true)]) {
       if (f == null || !f.existsSync()) continue;
       try {
-        final all = (jsonDecode(f.readAsStringSync()) as Map)['moves'] as Map;
+        final all = (KeptWhole.read(f) as Map)['moves'] as Map;
         for (final v in all.values) {
           final e = MoveEntry.fromJson(v);
           if (e == null || _by.containsKey(e.o)) continue;

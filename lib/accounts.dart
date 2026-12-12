@@ -137,7 +137,7 @@ class Accounts {
 
   /// [maxAccounts]: the most accounts kept. [maxDevices]: the most devices signed in to one account. [skew]: how far
   /// from this server's clock the time in a signed body may be.
-  static const maxAccounts = 200000;
+  static const maxAccounts = 5000;
   static const maxDevices = 20;
 
   /// The most an `acct-devices` body may be: the app's are a couple of hundred bytes (a device's number, a name of 60
@@ -170,10 +170,17 @@ class Accounts {
 
   /// What one place may add to the accounts kept in a day: bytes of blobs, and accounts made (M19: identities and
   /// addresses cost nothing, and 2,049 made-up accounts were all of [maxBytes], after which nobody could make one).
-  /// An account is a few kilobytes, so a place makes hundreds a day inside this; the whole takes a month of such
-  /// places to fill.
-  static const putBytesADayAPlace = 8 << 20;
-  static const newAccountsADayAPlace = 1000;
+  /// Most accounts are a few kilobytes, the largest 128.
+  static const putBytesADayAPlace = 2 << 20;
+  static const newAccountsADayAPlace = 100;
+
+  /// What everyone together may add in a day (UTC): accounts made and their blobs; and, counted apart so that a flood
+  /// of made-up ones leaves it alone, how much those already here may grow (the relay's second audit, 2026-12-12: one
+  /// address is a place of its own through each relay, so a share for each place alone held nobody). On 2026-12-12 the
+  /// main relay kept 160 accounts in 1.8 MB, and the most made in a day were 51.
+  static const newAccountsADay = 500;
+  static const newBytesADay = 4 << 20;
+  static const growthADay = 4 << 20;
 
   /// `acct-hello` from one place in an hour (L21: it was not counted at all, and says whether an address has an
   /// account). A device asks once as it starts.
@@ -195,8 +202,16 @@ class Accounts {
   static const passedFor = Duration(minutes: 10);
 
   /// All the blobs kept, in bytes: identities and addresses cost nothing to make, so [maxAccounts] alone would let one
-  /// person fill the server's memory and disk.
-  static const maxBytes = 256 << 20;
+  /// person fill the server's memory and disk. They are all in memory, on a relay that may have 300 MB for everything,
+  /// so it is what fits there (it was 256 MB). New accounts stop at [maxBytesForNew]: what is past it is for those
+  /// already here. They can always sign in, and save what takes no more room; and, up to [maxBytesAtAll], past every
+  /// other limit, a backup that is small whole ([alwaysKept]) or has grown by a little today ([alwaysGrows]): the same
+  /// things sealed again are seldom the same length.
+  static const maxBytes = 24 << 20;
+  static const maxBytesForNew = 16 << 20;
+  static const maxBytesAtAll = 40 << 20;
+  static const alwaysKept = 4 << 10;
+  static const alwaysGrows = 1 << 10;
 
   /// address (lower case) -> {id, key, bind, pw, pwv, seed, at, devices: [{d, n, p, at, seen}]}
   final Map<String, Map<String, Object?>> _accounts = {};
@@ -302,6 +317,61 @@ class Accounts {
       // Counts that can't be read are counts started again: said, and nothing else stops for it.
       stderr.writeln('account-tries.json could not be read ($e): the counts of guesses start again.');
     }
+  }
+
+  /// What everyone together has added today ([newAccountsADay], [newBytesADay], [growthADay]), by the day (UTC). Counted
+  /// again from the accounts' own days as the relay starts ([load]), but for what was grown.
+  String _today = '';
+  int _madeToday = 0, _madeBytesToday = 0, _grownToday = 0;
+
+  /// How much each account here has grown today, by address.
+  final Map<String, int> _grewToday = {};
+
+  /// Whether everyone together has room for an account more, of [size].
+  bool _roomForNew(int size, DateTime now) {
+    _newDay(now);
+    final ok = _accounts.length < maxAccounts && _bytes + size <= maxBytesForNew && _madeToday < newAccountsADay && _madeBytesToday + size <= newBytesADay;
+    if (!ok) _full('no more accounts are taken');
+    return ok;
+  }
+
+  /// Whether the account at [address] may grow by [bytes], to [size].
+  bool _roomToGrow(String address, int bytes, int size, DateTime now) {
+    _newDay(now);
+    if (bytes <= 0) return true;
+    if (_bytes + bytes <= maxBytes && _grownToday + bytes <= growthADay) return true;
+    if (_bytes + bytes <= maxBytesAtAll && (size <= alwaysKept || (_grewToday[address] ?? 0) + bytes <= alwaysGrows)) return true;
+    _full('accounts may only grow a little');
+    return false;
+  }
+
+  void _made(int size) {
+    _madeToday++;
+    _madeBytesToday += size;
+  }
+
+  void _grew(String address, int bytes) {
+    if (bytes <= 0) return;
+    _grownToday += bytes;
+    _grewToday[address] = (_grewToday[address] ?? 0) + bytes;
+  }
+
+  bool _saidFull = false;
+
+  /// Said once a day, for whoever keeps the relay: a person was turned away.
+  void _full(String what) {
+    if (_saidFull) return;
+    _saidFull = true;
+    stderr.writeln('accounts: WARNING: $what today: ${_accounts.length} kept in ${_bytes >> 10} KB, $_madeToday made today in ${_madeBytesToday >> 10} KB, grown by ${_grownToday >> 10} KB (limits: accounts.dart, maxBytes and newAccountsADay).');
+  }
+
+  void _newDay(DateTime now) {
+    final day = now.toUtc().toIso8601String().substring(0, 10);
+    if (day == _today) return;
+    _today = day;
+    _madeToday = _madeBytesToday = _grownToday = 0;
+    _grewToday.clear();
+    _saidFull = false;
   }
 
   /// Whether [place] may add [bytes] to the accounts today, an account made with them where [made]; counted where so.
@@ -579,7 +649,8 @@ class Accounts {
     final f = _file;
     if (f == null || !f.existsSync()) return;
     try {
-      final all = (jsonDecode(f.readAsStringSync()) as Map)['accounts'] as Map;
+      final whole = KeptWhole.read(f) as Map;
+      final all = whole['accounts'] as Map;
       final read = <String, Map<String, Object?>>{};
       for (final e in all.entries) {
         final a = (e.value as Map).cast<String, Object?>();
@@ -591,7 +662,11 @@ class Accounts {
         _byId[e.value['id'] as String] = e.key;
         _bytes += _sizeOf(e.value);
       }
-      final tombs = (jsonDecode(f.readAsStringSync()) as Map)['tombs'];
+      _newDay(_now());
+      for (final a in _accounts.values) {
+        if (a['at'] == _today) _made(_sizeOf(a));
+      }
+      final tombs = whole['tombs'];
       if (tombs is Map) {
         for (final e in tombs.entries) {
           final t = (e.value as Map).cast<String, Object?>();
@@ -628,9 +703,8 @@ class Accounts {
 
   /// Written at once where nothing was written in the last five seconds, else in five. The whole file is written each
   /// time: while all the accounts are under [writtenHerePast] that is done here, before the answer, as it always was
-  /// (a few milliseconds); past it the words are made and the file written off this thread ([KeptWhole.soon]). With
-  /// every blob there may be the file is a quarter of a gigabyte, and it was put into words on the relay's one thread
-  /// at every change (audit of 2026-12-11, M19).
+  /// (a few milliseconds); past it the file is written off this thread ([KeptWhole.soon]): it was put into words on the
+  /// relay's one thread at every change (audit of 2026-12-11, M19).
   static const writtenHerePast = 1 << 20;
 
   void _changed() {
@@ -810,9 +884,11 @@ class Accounts {
             if (had?['late'] != null) 'late': had!['late'],
           };
           final grows = _sizeOf(record) - (had == null ? 0 : _sizeOf(had));
-          if ((had == null && _accounts.length >= maxAccounts) || _bytes + grows > maxBytes) return err('No more accounts can be made on this server just now.');
+          if (had == null && !_roomForNew(grows, now)) return err('No more accounts can be made on this server just now.');
+          if (had != null && !_roomToGrow(address, grows, _sizeOf(record), now)) return err('This server has no room for a bigger backup just now. Try again tomorrow.');
           // One place's share of what all the accounts may be, a day (M19).
           if (!_mayPut(place, grows, had == null, now)) return err('Too many accounts were made or grown from where you are today. Try again tomorrow.');
+          had == null ? _made(grows) : _grew(address, grows);
           _bytes += grows;
           _accounts[address] = record;
           _byId[identity] = address;
