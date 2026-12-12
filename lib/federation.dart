@@ -345,6 +345,7 @@ class Federation {
     HomeBook? homes,
     GrantCheck? grantCheck,
     WithdrawCheck? withdrawCheck,
+    this.ownerOfRoom,
   })  : _now = now ?? DateTime.now,
         grantCheck = grantCheck ?? refuseGrants,
         withdrawCheck = withdrawCheck ?? refuseWithdraws,
@@ -371,6 +372,13 @@ class Federation {
   /// How long an app waits for a managed relay's answer, and how many wait at once.
   static const manageWithin = Duration(seconds: 15);
   static const manageMost = 256;
+
+  /// How many of those one connection may have waiting, and how many may wait on one relay.
+  static const manageEach = 8;
+  static const manageEachRelay = 32;
+
+  /// How many times a minute a circle relay may say its grants again on its link.
+  static const grantsAMinute = 12;
 
   /// How a circle relay's grant is checked, and a withdraw of one (circle_link.dart): stage 2's verifier once it is
   /// wired in; until then every one is refused, so circles turned on link none.
@@ -806,8 +814,15 @@ class Federation {
     if (!_carriesHops(link)) return;
     switch (m['t']) {
       case 'grants' when link.circle:
+        // Counted: each frame may hold [CircleLimits.grantsEach] grants, an admin's costing a signature for every
+        // admin its list names, and nothing held them to any number (audit of 2026-12-11, M3). A circle relay says
+        // its grants again when its file changes, looked at every ten seconds, and when one is withdrawn.
+        if (!link.grantsSaid.take(_now(), const Duration(minutes: 1), grantsAMinute)) return;
         link.used = _now();
-        _setGrants(link, _goodGrants(link.id, m['grants'], other: link));
+        final shown = m['grants'];
+        unawaited(_ownersOf(_grantRooms(link.id, shown)).then((owners) {
+          if (link.socket.isOpen && _links.contains(link)) _setGrants(link, _goodGrants(link.id, shown, owners, other: link));
+        }));
       case 'withdrawn' when link.circleStays:
         final room = m['room'];
         if (room is String && _ownGrants.any((g) => g['room'] == room)) {
@@ -925,20 +940,155 @@ class Federation {
   /// The circle links open, the newest last.
   Iterable<_Link> get _circleLinks => _links.where((l) => l.circle && l.socket.isOpen);
 
-  /// [said] read as grants for the relay named [relay]: each checked ([grantCheck]), not withdrawn, the latest for each
-  /// circle, and only for circles that have room for one more circle relay here ([CircleLimits.each]), [other]
-  /// (the link being looked at again) not counted.
-  Map<String, CircleGrant> _goodGrants(String relay, Object? said, {_Link? other}) {
+  // --- whose a circle is (audit of 2026-12-11, M3) ------------------------------------------------------------------
+
+  /// The owner of the circle whose room's hash is given, as this relay's own Files store knows it (files.dart,
+  /// `ownerOfCircleRoom`: the owner of that circle's Files space, by their Uplink id), or '' where no space here says.
+  /// Set by bin/relay.dart. A grant names its circle's owner itself, and signs with whatever key it names: before, a
+  /// stranger who made a key, called it a room's owner and signed a grant with it stood as a circle relay, took a
+  /// room's places here and kept its real owner's relays out (audit of 2026-12-11, M3; Matt: "The circle's Files
+  /// space"). Now a grant is believed only where the owner it names is the one the Files space is kept for.
+  String Function(String roomHash)? ownerOfRoom;
+
+  /// On a relay whose people's rooms are on another ([FedConfig.roomHome], where the Files spaces are too): the owner
+  /// that relay named for each room asked after, and when. Asked again once [roomOwnerFresh] old; where the rooms' relay
+  /// can't be asked (down, or from before it answered this), what it said in the last [roomOwnerKept] still stands, so
+  /// a circle relay that dials again meanwhile stays, and nothing new is believed.
+  final LinkedHashMap<String, ({String owner, DateTime at})> _roomOwners = LinkedHashMap();
+  final Map<int, Completer<Map?>> _ownerAsks = {};
+  int _ownerSeq = 0;
+  static const roomOwnerFresh = Duration(minutes: 10);
+  static const roomOwnerKept = Duration(days: 7);
+  static const roomOwnerWithin = Duration(seconds: 5);
+  static const roomOwnersMost = 4096;
+
+  /// The owner of each of [rooms] (room hashes): their Uplink id; '' where the circle has no Files space that says;
+  /// null where nobody can be asked now. On the rooms' relay (or a relay on its own) this relay's Files store says. On
+  /// any other, the rooms' relay is asked over the link kept with it (`{"fed": "room-owner", "q", "rooms": [...]}`,
+  /// answered `{"fed": "room-owner", "q", "owners": {<room>: <id or "">}}`), and only where it knows of no space does
+  /// this relay's own store say.
+  Future<Map<String, String?>> _ownersOf(Set<String> rooms) async {
+    final out = <String, String?>{};
+    if (rooms.isEmpty) return out;
+    final here = ownerOfRoom;
+    if (config.roomHome.isEmpty || _isSelfUrl(config.roomHome)) {
+      for (final r in rooms) {
+        out[r] = here?.call(r) ?? '';
+      }
+      return out;
+    }
+    final now = _now();
+    final ask = <String>[];
+    for (final r in rooms) {
+      final had = _roomOwners[r];
+      if (had != null && now.difference(had.at) < roomOwnerFresh) {
+        out[r] = had.owner;
+      } else {
+        ask.add(r);
+      }
+    }
+    if (ask.isNotEmpty) {
+      final link = _homeLink;
+      Map? said;
+      if (link != null) {
+        final q = _ownerSeq = (_ownerSeq + 1) & 0x7fffffff;
+        final answer = _ownerAsks[q] = Completer<Map?>();
+        _tell(link, {'fed': 'room-owner', 'q': q, 'rooms': ask});
+        said = await answer.future.timeout(roomOwnerWithin, onTimeout: () => null);
+        _ownerAsks.remove(q);
+      }
+      final at = _now();
+      for (final r in ask) {
+        final o = said?[r];
+        if (o is String && _hex(o, 32)) {
+          _roomOwners.remove(r);
+          _roomOwners[r] = (owner: o, at: at);
+          out[r] = o;
+        } else if (o == '') {
+          // No space says: not remembered, so rooms anyone can make up never push out what is known of real ones.
+          _roomOwners.remove(r);
+          out[r] = '';
+        } else {
+          // Not said: what it said within the week stands; else nobody knows.
+          final had = _roomOwners[r];
+          out[r] = had != null && at.difference(had.at) < roomOwnerKept ? had.owner : null;
+        }
+      }
+      while (_roomOwners.length > roomOwnersMost) {
+        _roomOwners.remove(_roomOwners.keys.first);
+      }
+    }
+    // A circle whose space the rooms' relay doesn't keep: this relay's own store, where it keeps one.
+    if (here != null) {
+      for (final r in rooms) {
+        if (out[r] == '') out[r] = here(r);
+      }
+    }
+    return out;
+  }
+
+  /// A relay this one keeps linked asks whose some rooms are ([_ownersOf]): answered from this relay's Files store, for
+  /// as many as one circle relay may show grants for.
+  void _ownersAsked(_Link link, Map m) {
+    final q = m['q'], rooms = m['rooms'];
+    if (q is! int || rooms is! List || !_kept(link)) return;
+    final here = ownerOfRoom;
+    link.used = _now();
+    _tell(link, {
+      'fed': 'room-owner',
+      'q': q,
+      'owners': {
+        for (final r in rooms.take(max(32, config.circleLimits.grantsEach)))
+          if (r is String && _hex(r, 64)) r: here?.call(r) ?? '',
+      },
+    });
+  }
+
+  /// Whether [named], the owner a grant names, is the circle's whose Files space is kept for [owner]: the same id, or
+  /// the id that owner has since moved to (a circle handed to its owner's new keys names the new id in its grants,
+  /// while the space is still kept under the old).
+  bool _ownerIs(String owner, Object? named) => owner.isNotEmpty && named is String && (named == owner || (_moves != null && _moves!.follow(owner) == named));
+
+  /// The room hashes [said] names grants for, for the relay named [relay]: what [_ownersOf] is asked.
+  Set<String> _grantRooms(String relay, Object? said) {
+    final out = <String>{};
+    if (!config.circles || said is! List) return out;
+    for (final g in said.take(config.circleLimits.grantsEach)) {
+      final room = g is Map ? g['room'] : null;
+      if (room is String && _hex(room, 64)) out.add(room);
+    }
+    return out;
+  }
+
+  /// [said] read as grants for the relay named [relay]: each for a circle whose owner ([owners], from [_ownersOf]) is
+  /// the one it names, checked ([grantCheck]), not withdrawn, the latest for each circle, and only for circles that
+  /// have room for one more circle relay here ([CircleLimits.each]), [other] (the link being looked at again) not
+  /// counted. The owner is looked at before the signature, so nothing a stranger made up costs a check or is remembered
+  /// by the verifier (its admin list's generation among it). A grant [other] holds already, the very same, is not
+  /// checked again; and where nobody can say whose a circle is just now, what [other] holds for it stays and nothing
+  /// new is taken.
+  Map<String, CircleGrant> _goodGrants(String relay, Object? said, Map<String, String?> owners, {_Link? other}) {
     final out = <String, CircleGrant>{};
     if (!config.circles || said is! List) return out;
     final now = _now();
     for (final g in said.take(config.circleLimits.grantsEach)) {
       final shaped = CircleGrant.shape(g);
       if (shaped == null || shaped.relay != relay || _withdrawn.containsKey('$relay ${shaped.room}')) continue;
-      final room = grantCheck(g as Map, relay: relay, now: now);
-      if (room == null || room != shaped.room) continue;
-      final had = out[room];
-      if (had == null || had.until < shaped.until) out[room] = shaped;
+      final owner = owners[shaped.room];
+      if (owner != null && !_ownerIs(owner, shaped.json['owner'])) continue;
+      final held = other?.grants[shaped.room];
+      final same = held != null && held.until > now.millisecondsSinceEpoch && jsonEncode(held.json) == jsonEncode(shaped.json);
+      if (owner == null && !same) {
+        // Nobody can say whose it is just now: the grant held for that circle stays as it is, the new one is not taken.
+        if (held != null && held.until > now.millisecondsSinceEpoch) out[shaped.room] ??= held;
+        continue;
+      }
+      if (!same) {
+        final room = grantCheck(g as Map, relay: relay, now: now);
+        if (room == null || room != shaped.room) continue;
+      }
+      final had = out[shaped.room];
+      if (had == null || had.until < shaped.until) out[shaped.room] = shaped;
     }
     // Each circle's share: the circle relays linked here for it now, this one and the link looked at again left out.
     out.removeWhere((room, _) {
@@ -2573,7 +2723,14 @@ class Federation {
     }
     // A circle relay: its grants, each checked, where circles are on here ([FedConfig.circles]); it stays while one is
     // good. One already linked here as a circle relay is looked at again in place of the old link, which goes.
-    final grants = url == null && stay ? _goodGrants(theirs, hello['grants']) : const <String, CircleGrant>{};
+    // Whose each circle is is asked first (audit of 2026-12-11, M3): of this relay's Files store, or of the rooms' relay.
+    var grants = const <String, CircleGrant>{};
+    if (url == null && stay && config.circles && hello['grants'] is List) {
+      final owners = await _ownersOf(_grantRooms(theirs, hello['grants']));
+      if (end.left || !socket.isOpen) return;
+      if (_stopped) return no('fed off');
+      grants = _goodGrants(theirs, hello['grants'], owners);
+    }
     final circle = grants.isNotEmpty;
     if (circle) {
       final others = {for (final l in _circleLinks) if (l.id != theirs) l.id};
@@ -2805,6 +2962,12 @@ class Federation {
     }
     final who = _whoOf(link);
     switch (m['fed']) {
+      case 'room-owner':
+        // Whose a circle's room is (audit of 2026-12-11, M3): asked of the rooms' relay by a relay it keeps, or its
+        // answer to what this relay asked it.
+        if (m['rooms'] != null) return _ownersAsked(link, m);
+        final owners = m['owners'];
+        if (config.roomHome.isNotEmpty && link.url == config.roomHome && owners is Map) _ownerAsks.remove(m['q'])?.complete(owners);
       case 'move':
         // A move another relay took. From one this relay keeps linked (Uplink's own), all of it as it says; from any
         // other, its statements alone, under that relay's count of records (each costs two signatures checked).
@@ -3260,6 +3423,9 @@ class _Link implements HopWire {
   /// official relay it dialled).
   final bool circle;
   final Map<String, CircleGrant> grants = {};
+
+  /// The `grants` frames it has said lately ([Federation.grantsAMinute]).
+  final grantsSaid = _Count();
 
   /// On the circle relay: the relay it dialled said it stays as one (`"standing": "circle"`).
   bool circleStays = false;
