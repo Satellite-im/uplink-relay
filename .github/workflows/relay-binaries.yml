@@ -6,6 +6,9 @@ on:
   workflow_dispatch:
   push:
     tags: ['v*']
+# Reads the repository and nothing more (audit of 2026-12-11, L30).
+permissions:
+  contents: read
 jobs:
   build:
     strategy:

@@ -1,0 +1,27 @@
+# The relay's own tests, on every push and pull request (audit of 2026-12-11, L30: the repository ran none of them
+# itself). The few that read the app's repository beside this one skip there, saying so.
+#
+# The actions are named by tag, not by commit: pin them to a commit's hash once it has been looked up
+# (`gh api repos/actions/checkout/git/ref/tags/v4`), which the audit's fixes, made with no network, could not do.
+name: Tests
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: 3.11.6
+      - run: dart pub get
+      - run: dart test -j 2 --timeout 4x
