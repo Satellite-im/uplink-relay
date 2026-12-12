@@ -198,9 +198,10 @@ class Hub {
     if (stmt == null) return _tell(e.ws, {'dir': 'move', 'ok': false, 'err': 'bad'});
     if (stmt.n != e.id) return _tell(e.ws, {'dir': 'move', 'ok': false, 'err': 'not yours'});
     final listed = accounts?.listedMove(stmt.o, stmt.d, e.device) ?? false;
-    final took = moves.take(stmt.json, listed: listed);
+    final took = moves.take(stmt.json, listed: listed, place: e.place);
     final entry = took.entry;
-    if (took.take == MoveTake.late || took.take == MoveTake.taken || took.take == MoveTake.bad || entry == null) {
+    // (`busy`: too many new moves from its place today, said as any other refusal.)
+    if (took.take == MoveTake.late || took.take == MoveTake.taken || took.take == MoveTake.bad || took.take == MoveTake.busy || entry == null) {
       return _tell(e.ws, {'dir': 'move', 'ok': false, 'err': took.take == MoveTake.bad ? 'bad' : took.take.name});
     }
     final first = entry.move.n == stmt.n;
@@ -261,7 +262,7 @@ class Hub {
     final u = e.awayAs, over = e.awayOver;
     if (!e.atHome || u == null || over == null) return false;
     // Its link gone a moment: dropped, as a connection going would drop it; the link's going closes [e] in a moment.
-    federation?.roomTo(u, e.id, e.device, data, over: over);
+    federation?.roomTo(u, e.id, e.device, data, over: over, place: e.place);
     return true;
   }
 
@@ -306,7 +307,9 @@ class Hub {
   }
 
   /// On the rooms' relay: what a connection on the relay linked by link [link] said about rooms.
-  void _guestSaid(int link, int u, String id, String device, Object data) {
+  /// [place]: where that connection is, as its relay says it (`<the relay's id>|<a mark of its address>`, or ending
+  /// `|` where the relay does not say): what it does here is counted by it, as a connection's own is by its address.
+  void _guestSaid(int link, int u, String id, String device, Object data, {String place = ''}) {
     // An identity that moved is never anyone here, whichever relay holds its connection: nothing it says of rooms is
     // taken, so a near relay that hasn't heard of the move yet can't keep it in a circle's rooms through its link.
     if (!_hex(id, 32) || moves.retired(id)) return;
@@ -315,7 +318,7 @@ class Hub {
     if (e == null) {
       if (_guests.keys.where((k) => k.startsWith('$link/')).length >= guestsALink) return;
       final socket = _GuestSocket(federation!, link, u, () => _guestGone(link, u));
-      e = _guests[key] = _End(id, socket, (what) => _tell(socket, what), device: device, place: 'relay:$link');
+      e = _guests[key] = _End(id, socket, (what) => _tell(socket, what), device: device, place: place.isEmpty ? 'relay:$link|' : place);
     }
     if (e.id != id) return;
     if (data is String) {
@@ -453,7 +456,7 @@ class Hub {
       if (a == null) {
         _tell(e.ws, {'dir': 'err', 'about': said['dir'], 'err': 'This server keeps no accounts.'});
       } else {
-        a.said(e.id, said, e.tell, device: e.device);
+        a.said(e.id, said, e.tell, device: e.device, place: e.place);
       }
     } else if (said['dir'] == 'move') {
       _moveSaid(e, said);
@@ -480,7 +483,7 @@ class Hub {
         // Where relays talk, who has a username is told with their home record, as a linked relay is told it: what
         // someone on another relay needs to be friends with them (federation.dart).
         final fed = federation;
-        h.said(e.id, said, fed != null && fed.on && said['dir'] == 'whois' ? (m) => e.tell(fed.withHome(m)) : e.tell);
+        h.said(e.id, said, fed != null && fed.on && said['dir'] == 'whois' ? (m) => e.tell(fed.withHome(m)) : e.tell, null, e.place);
       }
     } else if (said['watch'] is List) {
       // Names to be told about from now on, and how each stands now: here, here but away, or when last seen.
@@ -1623,6 +1626,7 @@ class Hub {
     _passLog?.flushNow(standing: _passKnown.length, all: _allPass);
     moves.save();
     handles?.save();
+    moves.flush();
     pushes?.flush();
     invites?.save();
     words?.save();

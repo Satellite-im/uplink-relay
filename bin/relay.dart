@@ -124,6 +124,9 @@ Future<void> _main(List<String> args) async {
   // spaces also have its circle relays' room, their files' chunks placed on them over their links (circle_relays.dart;
   // the app's docs/CIRCLE_RELAYS.md, section 5).
   final files = Files(dir: Directory('${data.path}/files'), config: FilesConfig.fromEnvironment(env), verbose: verbose, circles: federation != null && fedConfig.circles ? federation.circleLink : null);
+  // Whose a circle's room is, for a relay's grant to keep it (audit of 2026-12-11, M3): the owner of the circle's Files
+  // space here, where it has one.
+  federation?.ownerOfRoom = files.ownerOfCircleRoom;
   // Invites waiting for someone not on the app yet, kept by a hash of their number and taken only by the install that
   // verified it (invites.dart; Matt, 2026-11-17: "a link that eventually follows through after they setup their account").
   final invites = Invites(dataDir: data, phoneKeyOf: handles.phoneKeyOf, whoOf: handles.whoOf, verbose: verbose);

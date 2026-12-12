@@ -7,6 +7,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:ghost_relay/accounts.dart';
 import 'package:ghost_relay/held_store.dart';
 import 'package:ghost_relay/hub.dart';
 import 'package:ghost_relay/p256.dart';
@@ -15,6 +16,8 @@ import 'package:ghost_relay/pushes.dart';
 import 'package:ghost_relay/relay.dart';
 import 'package:ghost_relay/ws_door.dart';
 import 'package:test/test.dart';
+
+import 'fed_support.dart';
 
 final _rnd = Random(1211);
 List<int> _bytes(int n) => [for (var i = 0; i < n; i++) _rnd.nextInt(256)];
@@ -108,6 +111,18 @@ Uint8List _mailFrame(List<int> from, List<int> packet) => Uint8List.fromList([Hu
 
 /// A room's packet as another relay's copy of it is ([Hub.keepCopy]): `[2][the room][from][the packet]`.
 Uint8List _roomFrame(String room, List<int> from, List<int> packet) => Uint8List.fromList([Hub.toRoom, ..._unhex(room), ...from, ...packet]);
+
+/// Accounts that note the place each thing said to them came with.
+class _SeesPlace extends Accounts {
+  _SeesPlace({required super.handles, required super.moves, required super.now});
+  final places = <String>[];
+
+  @override
+  Future<void> said(String id, Map said, void Function(Map<String, Object?>) tell, {String device = '', String place = ''}) {
+    places.add(place);
+    return super.said(id, said, tell, device: device, place: place);
+  }
+}
 
 void main() {
   Relay? relay;
@@ -639,5 +654,28 @@ void main() {
         expect(f.statSync().mode & 0x1ff, 0x180, reason: f.path);
       }
     }
+  });
+
+  // The place a connection is counted by, end to end: someone on an edge relay, whose rooms and account are on the
+  // rooms' relay, is counted there by the edge relay's name and its mark of their address, never the address itself.
+  test('a guest on an edge relay reaches the rooms\' relay\'s accounts with a place of the relay it is on and sixteen hex digits', () async {
+    final net = FakeNet();
+    final urls = ['wss://main.test/hub', 'wss://edge.test/hub'];
+    final main = TestRelay(net, 'main.test', seed: 1, keep: urls);
+    final edge = TestRelay(net, 'edge.test', seed: 2, keep: urls, roomHome: main.url);
+    // The rooms' relay's hub, with accounts that say what they were told (it takes the federation's guests as it is made).
+    final seen = _SeesPlace(handles: main.handles, moves: main.moves, now: net.now);
+    Hub(now: net.now, handles: main.handles, accounts: seen, federation: main.fed, moves: main.moves);
+    await net.pass(const Duration(seconds: 1));
+    await net.settle();
+    final someone = Install();
+    expect((await someone.signIn(edge, from: '203.0.113.5'))['ok'], isTrue);
+    await net.settle();
+    someone.say({'dir': 'acct-find', 'h': 'ab' * 32});
+    await net.settle();
+    expect(seen.places, hasLength(1));
+    expect(seen.places.single, matches(RegExp('^${RegExp.escape(edge.id)}\\|[0-9a-f]{16}\$')));
+    expect(seen.places.single, '${edge.id}|${edge.fed.placeMark('203.0.113.5')}');
+    expect(seen.places.single, isNot(contains('203.0.113')));
   });
 }
