@@ -8,13 +8,15 @@ import 'eip712.dart';
 import 'keccak.dart';
 import 'move.dart';
 import 'p256.dart';
+import 'secp256k1.dart';
 import 'sha256.dart';
 import 'stardust_v2.dart';
 
 /// Usernames as records on the chain (Matt, 2026-12-10: "Anyone could look up a username's owner without trusting the
 /// relay"; the app's docs/onchain_usernames.md). The contract is the app's contracts/stardust/src/UplinkNames.sol: a
 /// username's hash to the identity's P-256 key, changed only with that key's own signature. This relay keeps its rules
-/// and pays the gas, from Stardust v2's payer key (the contract's `registrar`):
+/// and pays the gas, from the contract's `registrar`: a key of its own ([NamesChainConfig.registrarKey]), or Stardust
+/// v2's payer key where none is given, which only a testnet takes:
 ///
 /// - **A claim** goes on the chain once the name has been held here [NamesChainConfig.holdDays] (Matt's choice: 7). The
 ///   app is told it may (`name`'s `chain.ready`), signs [signedBytes] with its identity key and says
@@ -540,7 +542,9 @@ class RpcNamesChain implements NamesChainRpc {
 }
 
 /// Where the contract is and the rules: from the environment where `GHOST_NAMES_CHAIN_CONTRACT` is set and Stardust
-/// v2 is on (its chain, RPCs and payer key are used); null otherwise, and names stay off the chain.
+/// v2 is on (its chain and RPCs are used); null otherwise, and names stay off the chain. What sends is the key in
+/// `GHOST_NAMES_REGISTRAR_KEY_FILE`, else v2's payer key. On Monad's main network it must be a key of its own (Matt,
+/// 2026-12-11; the contracts' audit, M3): without one, or with one that is the payer's or the signer's, names stay off.
 class NamesChainConfig {
   NamesChainConfig({
     required this.chainId,
@@ -552,6 +556,7 @@ class NamesChainConfig {
     this.claimGas = 400000,
     this.releaseGas = 250000,
     this.moveGas = 500000,
+    this.registrarKey,
   }) : contract = contract.toLowerCase();
 
   final int chainId;
@@ -565,10 +570,30 @@ class NamesChainConfig {
   /// The gas each is given. Monad bills the whole limit, so these come down to what a testnet run takes.
   final int claimGas, releaseGas, moveGas;
 
+  /// The registrar's own key; null where v2's payer sends for it.
+  final List<int>? registrarKey;
+
+  /// Monad's main network.
+  static const mainnet = 143;
+
   static NamesChainConfig? from(Map<String, String> env, StardustV2Config? v2) {
     if (v2 == null) return null;
     final contract = (env['GHOST_NAMES_CHAIN_CONTRACT'] ?? '').trim();
     if (!Eip712.isAddress(contract)) return null;
+    final keyFile = (env['GHOST_NAMES_REGISTRAR_KEY_FILE'] ?? '').trim();
+    List<int>? key;
+    if (keyFile.isNotEmpty) {
+      // Asked for and not readable: off, never another key in its place.
+      try {
+        key = Eip712.unhex(File(keyFile).readAsStringSync().trim());
+        if (key.length != 32) return null;
+        final address = Secp256k1.addressOfScalar(key);
+        if (address == v2.payer || address == Secp256k1.addressOfScalar(v2.signerKey)) return null;
+      } catch (_) {
+        return null;
+      }
+    }
+    if (key == null && v2.chainId == mainnet) return null;
     int number(String name, int or) => int.tryParse((env[name] ?? '').trim()) ?? or;
     return NamesChainConfig(
       chainId: v2.chainId,
@@ -580,6 +605,7 @@ class NamesChainConfig {
       claimGas: number('GHOST_NAMES_CHAIN_CLAIM_GAS', 400000),
       releaseGas: number('GHOST_NAMES_CHAIN_RELEASE_GAS', 250000),
       moveGas: number('GHOST_NAMES_CHAIN_MOVE_GAS', 500000),
+      registrarKey: key,
     );
   }
 }

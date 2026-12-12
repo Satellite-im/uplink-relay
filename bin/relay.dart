@@ -382,10 +382,16 @@ Future<void> _main(List<String> args) async {
     hub.onSettled.add(v2.moved);
   }
   // Usernames as records on the chain (names_chain.dart; the app's docs/onchain_usernames.md), with v2 on and
-  // GHOST_NAMES_CHAIN_CONTRACT set: sent and paid for by v2's payer key, the contract's registrar. Only on the relay that
+  // GHOST_NAMES_CHAIN_CONTRACT set: sent and paid for by the contract's registrar, the key in
+  // GHOST_NAMES_REGISTRAR_KEY_FILE, else v2's payer (never on a main network). Only on the relay that
   // keeps the one directory (uplink-main).
   final namesConfig = NamesChainConfig.from(env, v2Config);
-  final namesChain = v2 == null || namesConfig == null ? null : NamesChain(config: namesConfig, rpc: RpcNamesChain(namesConfig.rpc), payer: payer!, dataDir: data, say: handles.sayTo);
+  if (v2 != null && namesConfig == null && (env['GHOST_NAMES_CHAIN_CONTRACT'] ?? '').trim().isNotEmpty) {
+    stderr.writeln('relay: usernames stay off the chain: the contract isn\'t an address, or its registrar\'s key (GHOST_NAMES_REGISTRAR_KEY_FILE) is missing or does another job');
+  }
+  final ownRegistrar = namesConfig?.registrarKey;
+  final registrar = ownRegistrar == null ? payer : PayerKey(chainId: namesConfig!.chainId, rpc: namesConfig.rpc, key: ownRegistrar);
+  final namesChain = v2 == null || namesConfig == null ? null : NamesChain(config: namesConfig, rpc: RpcNamesChain(namesConfig.rpc), payer: registrar!, dataDir: data, say: handles.sayTo);
   if (namesChain != null) {
     handles.namesChain = namesChain;
     // A move settled (its 24 hours over, uncontested or given up to one): its statement goes on the chain.
@@ -405,7 +411,7 @@ Future<void> _main(List<String> args) async {
       namesChain
         ..load()
         ..start();
-      stdout.writeln('relay: usernames on the chain (contract ${namesConfig!.contract}, registrar ${payer!.address})');
+      stdout.writeln('relay: usernames on the chain (contract ${namesConfig!.contract}, registrar ${registrar!.address})');
     }
     if (buckets == null) return;
     buckets
